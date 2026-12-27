@@ -1,0 +1,109 @@
+// pdf.cby -- a song's pages written as a PDF: A4, its words in Helvetica
+// and Helvetica Bold (which every PDF reader has, so none is put in it),
+// all of it plain text (Latin letters beyond ASCII written as \ and their
+// number), so its bytes are counted as its characters.
+
+use local song
+use local layout
+
+// a number for a PDF: two decimals at most
+str pdf_number double V {
+	long Hundredths = (long)(V * 100.0 + (V < 0.0 ? -0.5 : 0.5))
+	bool Neg = Hundredths < 0
+	if Neg {
+		Hundredths = -Hundredths
+	}
+	str Out = (Hundredths / 100).text
+	long Rest = Hundredths % 100
+	if Rest != 0 {
+		str Frac = Rest < 10 ? "0" + Rest.text : Rest.text
+		if Frac.ends_with "0" {
+			Frac = Frac[0 to 0]
+		}
+		Out = Out + "." + Frac
+	}
+	return Neg ? "-" + Out : Out
+}
+
+// a text as a PDF string, in brackets: ( ) and \ escaped, what isn't ASCII as \ and three octal digits
+str pdf_string const str &T {
+	str Out = "("
+	for Code in ansi_codes T {
+		if Code == 40 || Code == 41 || Code == 92 {
+			Out = Out + "\\" + ansi_text(Code)
+		} else if Code >= 32 && Code < 127 {
+			Out = Out + ansi_text(Code)
+		} else {
+			str Oct = ((Code >> 6) & 7).text + ((Code >> 3) & 7).text + (Code & 7).text
+			Out = Out + "\\" + Oct
+		}
+	}
+	return Out + ")"
+}
+
+// an ASCII character, from its number
+str ansi_text int Code {
+	str All = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+	if Code < 32 || Code > 126 {
+		return "?"
+	}
+	long At = Code - 32
+	return All[At to At]
+}
+
+// what draws a page
+str page_stream const page &P {
+	str Out = ""
+	for It in P.Items {
+		// (y counts up from the page's foot, in a PDF)
+		if It.Kind == "rule" {
+			double Ry = PAGE_H - It.Y
+			Out = Out + pdf_number(It.Grey) + " G 0.6 w " + pdf_number(It.X) + " " + pdf_number(Ry) + " m " + pdf_number(It.X + It.W) + " " + pdf_number(Ry) + " l S\n"
+			continue
+		}
+		double Base = PAGE_H - It.Y - It.Size * 0.82
+		str Font = It.Bold ? "/F2" : "/F1"
+		Out = Out + "BT " + pdf_number(It.Grey) + " g " + Font + " " + pdf_number(It.Size) + " Tf 1 0 0 1 " + pdf_number(It.X) + " " + pdf_number(Base) + " Tm " +
+			pdf_string(It.Text) + " Tj ET\n"
+	}
+	return Out
+}
+
+// the whole PDF
+str song_pdf const song &S, int Shift {
+	list page Pages = lay_out S, Shift
+	list str Objects
+	// 1 the catalog, 2 the pages, 3 and 4 the fonts, 5 what it says it is;
+	// then each page and what draws it
+	long N = Pages.length
+	str Kids = ""
+	for I in N {
+		Kids = Kids + (6 + I * 2).text + " 0 R "
+	}
+	Objects.add "<< /Type /Catalog /Pages 2 0 R >>"
+	Objects.add "<< /Type /Pages /Kids [" + Kids + "] /Count " + N.text + " >>"
+	Objects.add "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"
+	Objects.add "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"
+	str Title = S.Title.trim == "" ? "Untitled" : S.Title.trim
+	Objects.add "<< /Title " + pdf_string(Title) + " /Author " + pdf_string(S.Composers.trim) + " /Creator (CabChord) >>"
+	for P in Pages {
+		str Stream = page_stream P
+		long Me = Objects.length + 1
+		Objects.add "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " + pdf_number(PAGE_W) + " " + pdf_number(PAGE_H) + "] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents " +
+			(Me + 1).text + " 0 R >>"
+		Objects.add "<< /Length " + Stream.length.text + " >>\nstream\n" + Stream + "endstream"
+	}
+	str Out = "%PDF-1.4\n"
+	list long Offsets
+	for I in Objects.length {
+		Offsets.add Out.length
+		Out = Out + (I + 1).text + " 0 obj\n" + Objects[I] + "\nendobj\n"
+	}
+	long Xref = Out.length
+	Out = Out + "xref\n0 " + (Objects.length + 1).text + "\n0000000000 65535 f \n"
+	for O in Offsets {
+		Out = Out + O.text.pad_left(10).replace(" ", "0") + " 00000 n \n"
+	}
+	Out = Out + "trailer\n<< /Size " + (Objects.length + 1).text + " /Root 1 0 R /Info 5 0 R >>\nstartxref\n" + Xref.text + "\n%%EOF\n"
+	return Out
+}

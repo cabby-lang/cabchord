@@ -1,0 +1,1635 @@
+// cabchord.cby -- CabChord: chord charts written and printed, in Cabby,
+// in Cabpatch's look; on a computer and on a phone.
+//
+//	cabchord [FILE.chord]
+//	cabchord --pdf FILE.chord OUT.pdf [SEMITONES]    (no window: its PDF)
+//
+// A chart is typed with each chord in square brackets just before the
+// syllable it falls on ([G]Every morning [C]light), {Verse 1} starting a
+// section and | G | C | D | a line of bars (song.cby has the rest). As
+// it's typed, it's shown as it prints: the title at the top left, the
+// composers under it, the key, tempo and time; bold section headings;
+// bold chords over the words, a chord inside a word splitting it with a
+// hyphen ("an - gel"); one column or two; the copyright at the foot of the
+// last page, and "1 of 2" when there's more than one (layout.cby). It's
+// exported as a PDF (pdf.cby), and printed.
+//
+// On a computer: the song's details and its chart at the left, the pages
+// at the right; New, Open, Save, Export PDF and Print. Ctrl+N, Ctrl+O,
+// Ctrl+S (Ctrl+Shift+S: Save as), Ctrl+E export, Ctrl+P print; Ctrl+Z and
+// Ctrl+Y; Ctrl+[ a chord's brackets, Ctrl+] a section's.
+//
+// On a phone: the songs (kept in the app's own folder, saved as they're
+// typed); a song's chart typed with a bar of its chords over the keyboard
+// (a tap puts [G] in at the caret), its pages to read (a pinch zooms, a
+// swipe goes to the next), Share PDF, and its details.
+//
+// $CABCHORD_TELL: what it does, printed (for its tests).
+
+use gui
+use look
+use files
+use directories
+use desktop
+use shell
+use time
+use local song
+use local layout
+use local pdf
+use local editor
+
+const double BAR_H = 52.0        // the computer's bar along the top
+const double PAD = 16.0
+
+struct zone {
+	double X
+	double Y
+	double W
+	double H
+	str What
+	int N
+}
+
+// a song in the phone's list
+struct entry {
+	str Path
+	str Title
+	str Key
+	str Tempo
+	str Time
+	int Pages
+	bool Two
+}
+
+object cabchord : gui.window {
+	gui.canvas C
+	list zone Zones
+	bool Phone
+	bool Tells
+	song S                   // its details (its chart is in E)
+	chart_editor E
+	str Path                 // its file ("": not saved yet)
+	bool Changed
+	int Shift                // the chords moved, in semitones (shown and exported; not saved)
+	list page Pages
+	bool PagesStale = true
+	str Focus = "chart"      // what has the keys: "chart", a detail ("title"...), "search", or ""
+	long FCaret              // the caret in a detail, its byte
+	double PreviewScroll
+	double PreviewMost
+	bool Dragging
+	str Said
+	long SaidAt
+	double FitR              // the screen's font against Helvetica: its size made this much
+	double FitB
+	str Opening              // the file to open as it starts
+	str AskedFor             // what a question's yes does ("new", "open", "delete")
+	// the phone's
+	str Screen = "songs"     // "songs", "write", "chart" or "details"
+	list entry Library
+	str Search
+	double ListScroll
+	double ListMost
+	long SaveDue
+	int PageAt
+	double Zoom = 1.0
+	double PanX
+	double PanY
+	double SwipeX
+	double EdPan
+	int Holding = -1
+
+	void build {
+		set_title "CabChord"
+		set_size 1280, 800
+		set_background "transparent"
+		Phone = gui.one_window
+		Tells = shell.has "CABCHORD_TELL"
+		if !look.cards || Phone {
+			set_margin 0
+		}
+		E.Size = Phone ? 16.0 : 13.0
+		C = add_canvas 0, 0
+		C.on_draw draw
+		C.on_click clicked
+		C.on_mouse_move moved
+		C.on_release released
+		C.on_wheel wheeled
+		C.on_pan panned
+		C.on_pinch pinched
+		C.on_hold held
+		C.set_description "CabChord"
+		on_key keyed
+		if !Phone {
+			on_text typed
+			C.set_typing true
+		}
+		every time.milliseconds(250), tick
+		if Phone {
+			load_library
+			tell "screen songs, songs " + Library.length.text
+		} else if Opening.length > 0 {
+			str File = Opening.copy
+			open_file File
+		} else {
+			new_song
+		}
+	}
+
+	void tell const str &Words {
+		if Tells {
+			println Words
+		}
+	}
+
+	void say const str &Words {
+		Said = Words.copy
+		SaidAt = gui.now_ms
+		tell "said " + Words
+		C.redraw
+	}
+
+	void tick {
+		long Now = gui.now_ms
+		if E.Changed {
+			E.Changed = false
+			touched
+		}
+		if SaveDue > 0 && Now >= SaveDue {
+			SaveDue = 0
+			save_phone
+		}
+		if Said != "" && Now - SaidAt > 2600 {
+			Said = ""
+			C.redraw
+		}
+	}
+
+	// something in the song changed: its pages laid out again, and (on a phone) saved soon
+	void touched {
+		PagesStale = true
+		if !Changed {
+			Changed = true
+			named
+		}
+		if Phone {
+			SaveDue = gui.now_ms + 800
+		}
+		C.redraw
+	}
+
+	// ---- the song
+
+	song song_now {
+		song Now = S.copy
+		Now.Body = E.text
+		return Now
+	}
+
+	void refresh_pages {
+		if !PagesStale {
+			return
+		}
+		song Now = song_now
+		Pages = lay_out Now, Shift
+		PagesStale = false
+		if PageAt >= Pages.length {
+			PageAt = (int)Pages.length - 1
+		}
+		tell "pages " + Pages.length.text
+	}
+
+	void named {
+		str Name = S.Title.trim == "" ? "Untitled" : S.Title.trim
+		set_title (Changed && !Phone ? "• " : "") + Name + " · CabChord"
+	}
+
+	void show_song const str &Text {
+		S = read_song Text
+		E.set_text S.Body
+		Shift = 0
+		PagesStale = true
+		Changed = false
+		PreviewScroll = 0.0
+		PageAt = 0
+		Zoom = 1.0
+		PanX = 0.0
+		PanY = 0.0
+		named
+	}
+
+	void new_song {
+		show_song "{Verse 1}\n[G]Each chord in [C]brackets, just be[D]fore its [G]syllable\n"
+		Path = ""
+		Focus = "title"
+		FCaret = S.Title.length
+		tell "new song"
+		C.redraw
+	}
+
+	void open_file const str &File {
+		if !files.exists(File) {
+			new_song
+			Path = File.copy
+			return
+		}
+		str Text = files.read File else {
+			say "That file can't be read"
+			return
+		}
+		show_song Text
+		Path = File.copy
+		Focus = "chart"
+		tell "opened " + File + ", pages " + lay_out(song_now, 0).length.text
+		C.redraw
+	}
+
+	bool save_to const str &File {
+		song Now = song_now
+		files.write File, write_song(Now) else {
+			say "Can't save there"
+			return false
+		}
+		Path = File.copy
+		Changed = false
+		named
+		tell "saved " + File
+		return true
+	}
+
+	void save {
+		if Path == "" {
+			save_as
+			return
+		}
+		str Where = Path.copy
+		if save_to Where {
+			say "Saved"
+		}
+	}
+
+	void save_as {
+		ask_save_file Path == "" ? file_name(S.Title) + ".chord" : Path, save_chosen
+	}
+
+	void save_chosen {
+		str File = chosen_file
+		if !File.ends_with(".chord") && !File.contains(".") {
+			File = File + ".chord"
+		}
+		if save_to File {
+			say "Saved"
+		}
+	}
+
+	void open_asked {
+		if Changed {
+			AskedFor = "open"
+			ask "Open another song? The changes to this one aren't saved.", answered
+			return
+		}
+		ask_open_file open_chosen
+	}
+
+	void open_chosen {
+		open_file chosen_file
+	}
+
+	void new_asked {
+		if Changed {
+			AskedFor = "new"
+			ask "Start a new song? The changes to this one aren't saved.", answered
+			return
+		}
+		new_song
+	}
+
+	void answered {
+		if AskedFor == "new" {
+			new_song
+		} else if AskedFor == "open" {
+			Changed = false
+			ask_open_file open_chosen
+		} else if AskedFor == "delete" {
+			delete_held
+		}
+		AskedFor = ""
+	}
+
+	// ---- the PDF: exported, printed, shared
+
+	void export_asked {
+		ask_save_file file_name(S.Title) + ".pdf", export_chosen
+	}
+
+	void export_chosen {
+		str File = chosen_file
+		if !File.ends_with(".pdf") {
+			File = File + ".pdf"
+		}
+		song Now = song_now
+		files.write File, song_pdf(Now, Shift) else {
+			say "Can't save the PDF there"
+			return
+		}
+		refresh_pages
+		tell "exported " + File + ", pages " + Pages.length.text
+		say "PDF saved"
+	}
+
+	str temp_pdf {
+		str Dir = Phone ? directories.save_folder("CabChord") + "/shared" : (shell.has("XDG_RUNTIME_DIR") ? shell.get("XDG_RUNTIME_DIR") : "/tmp")
+		directories.make Dir else {
+			return ""
+		}
+		str File = Dir + "/" + file_name(S.Title) + ".pdf"
+		song Now = song_now
+		files.write File, song_pdf(Now, Shift) else {
+			return ""
+		}
+		return File
+	}
+
+	void print_asked {
+		str File = temp_pdf
+		if File == "" {
+			say "Can't print it"
+			return
+		}
+		tell "printing " + File
+		ask_print File, printed
+	}
+
+	void printed {
+		say "Sent to the printer"
+	}
+
+	void share_pdf {
+		str File = temp_pdf
+		if File == "" {
+			say "Can't make the PDF"
+			return
+		}
+		tell "sharing " + File
+		str Title = S.Title.trim == "" ? "Untitled" : S.Title.trim
+		if !desktop.share(File, Title) {
+			say "Nothing here can take a PDF"
+		}
+	}
+
+	// ---- the details
+
+	str field_value const str &Name const {
+		if Name == "title" {
+			return S.Title.copy
+		} else if Name == "composers" {
+			return S.Composers.copy
+		} else if Name == "key" {
+			return S.Key.copy
+		} else if Name == "tempo" {
+			return S.Tempo.copy
+		} else if Name == "time" {
+			return S.Time.copy
+		} else if Name == "copyright" {
+			return S.Copyright.join "\n"
+		} else if Name == "search" {
+			return Search.copy
+		}
+		return ""
+	}
+
+	void set_field const str &Name, const str &Value {
+		if Name == "title" {
+			S.Title = Value.copy
+			named
+		} else if Name == "composers" {
+			S.Composers = Value.copy
+		} else if Name == "key" {
+			S.Key = Value.copy
+		} else if Name == "tempo" {
+			S.Tempo = Value.copy
+		} else if Name == "time" {
+			S.Time = Value.copy
+		} else if Name == "copyright" {
+			list str Parts = Value.split "\n"
+			S.Copyright = Parts
+			// (a last line still being started is kept)
+			if Value.ends_with "\n" {
+				S.Copyright.add ""
+			}
+		} else if Name == "search" {
+			Search = Value.copy
+			ListScroll = 0.0
+			C.redraw
+			return
+		}
+		touched
+	}
+
+	void focus_on const str &Name {
+		Focus = Name.copy
+		FCaret = field_value(Name).length
+		if Phone {
+			C.set_typing Name != ""
+			C.fresh_typing
+			C.set_input Name == "tempo" ? "number" : "text"
+		}
+		C.redraw
+	}
+
+	list str field_order {
+		return {"title", "composers", "key", "tempo", "time", "copyright"}
+	}
+
+	void type_in const str &T {
+		if Focus == "chart" {
+			E.replace_with T, true
+			return
+		}
+		if Focus == "" {
+			return
+		}
+		str F = Focus.copy
+		str V = field_value F
+		long At = FCaret > V.length ? V.length : FCaret
+		str Before = At > 0 ? V[0 to At - 1] : ""
+		str After = At < V.length ? V[At to V.length - 1] : ""
+		str Clean = F == "copyright" ? T.copy : T.replace("\n", " ")
+		set_field F, Before + Clean + After
+		FCaret = At + Clean.length
+	}
+
+	// a detail's keys (true: it took the key)
+	bool field_key const str &K {
+		str F = Focus.copy
+		str V = field_value F
+		long At = FCaret > V.length ? V.length : FCaret
+		if K == "backspace" {
+			if At > 0 {
+				long B = before_letter V, At
+				str Before = B > 0 ? V[0 to B - 1] : ""
+				str After = At < V.length ? V[At to V.length - 1] : ""
+				set_field F, Before + After
+				FCaret = B
+			}
+		} else if K == "delete" {
+			if At < V.length {
+				long N = after_letter V, At
+				str Before = At > 0 ? V[0 to At - 1] : ""
+				str After = N < V.length ? V[N to V.length - 1] : ""
+				set_field F, Before + After
+			}
+		} else if K == "left" {
+			FCaret = At > 0 ? before_letter(V, At) : 0
+		} else if K == "right" {
+			FCaret = At < V.length ? after_letter(V, At) : V.length
+		} else if K == "home" {
+			FCaret = 0
+		} else if K == "end" {
+			FCaret = V.length
+		} else if K == "enter" && Focus == "copyright" {
+			type_in "\n"
+		} else if K == "enter" || K == "tab" || K == "shift+tab" {
+			if Focus == "search" {
+				return true
+			}
+			list str Order = field_order
+			long I = Order.find Focus
+			if K == "shift+tab" {
+				focus_on I > 0 ? Order[I - 1] : Order[0]
+			} else if I + 1 < Order.length && (Phone || I + 1 < Order.length) {
+				focus_on Order[I + 1]
+			} else {
+				focus_on Phone ? "" : "chart"
+			}
+		} else if K == "ctrl+v" {
+			type_in gui.clipboard
+		} else if K == "ctrl+a" {
+			FCaret = V.length
+		} else {
+			return false
+		}
+		C.redraw
+		return true
+	}
+
+	// ---- drawing
+
+	void add_zone double X, double Y, double W, double H, const str &What, int N {
+		Zones.add zone{.X = X, .Y = Y, .W = W, .H = H, .What = What.copy, .N = N}
+	}
+
+	str font const str &Face, double Points {
+		return Face + " " + ((int)(Points + 0.5)).text
+	}
+
+	void draw {
+		Zones.clear
+		refresh_pages
+		double W = (double)C.width
+		double H = (double)C.height
+		if FitR <= 0.0 {
+			str Sample = "Every morning light comes streaming, the quick brown fox"
+			C.set_font "Sans 100"
+			C.set_font_size 100.0
+			FitR = text_width(Sample, false, 100.0) / C.text_width(Sample)
+			C.set_font "Sans Bold 100"
+			C.set_font_size 100.0
+			FitB = text_width(Sample, true, 100.0) / C.text_width(Sample)
+		}
+		if Phone {
+			C.set_color look.window_fill == "transparent" ? DESKTOP.copy : look.window_fill
+			C.fill_rectangle 0.0, 0.0, W, H
+			if Screen == "songs" {
+				draw_songs W, H
+			} else if Screen == "write" {
+				draw_write W, H
+			} else if Screen == "chart" {
+				draw_chart W, H
+			} else {
+				draw_details W, H
+			}
+		} else {
+			C.fill_with look.window_fill
+			draw_desk W, H
+		}
+		if Said != "" {
+			C.set_font font("Sans", Phone ? 15.0 : 13.0)
+			double Tw = C.text_width(Said) + 32.0
+			double Ty = Phone ? H - 170.0 : H - 56.0
+			C.set_color BORDER
+			C.fill_round_rectangle (W - Tw) / 2.0, Ty, Tw, 38.0, 19.0
+			C.set_color TEXT
+			C.write (W - Tw) / 2.0 + 16.0, Ty + 10.0, Said
+		}
+	}
+
+	// a page, as it prints: white paper, its words in the screen's font fitted to the PDF's
+	void draw_paper const page &P, double X, double Y, double Scale {
+		C.set_color "#ffffff"
+		C.fill_rectangle X, Y, PAGE_W * Scale, PAGE_H * Scale
+		for It in P.Items {
+			if It.Kind == "rule" {
+				C.set_color grey_hex(It.Grey)
+				C.fill_rectangle X + It.X * Scale, Y + It.Y * Scale, It.W * Scale, Scale * 0.6 < 1.0 ? 1.0 : Scale * 0.6
+				continue
+			}
+			double Px = It.Size * Scale * (It.Bold ? FitB : FitR)
+			if Px < 1.0 {
+				continue
+			}
+			C.set_font (It.Bold ? "Sans Bold " : "Sans ") + ((int)(Px + 0.5)).text
+			C.set_font_size Px
+			C.set_color grey_hex(It.Grey)
+			C.write X + It.X * Scale, Y + It.Y * Scale + It.Size * Scale * 0.06, It.Text
+		}
+	}
+
+	// a box to type a detail in
+	void draw_field double X, double Y, double W, double H, const str &Name, double Size {
+		bool Has = Focus == Name
+		C.set_color FIELD
+		C.fill_round_rectangle X, Y, W, H, look.control_radius
+		C.set_color Has ? ACCENT.copy : BORDER.copy
+		C.set_line_width Has ? 2.0 : 1.0
+		C.round_rectangle X + 0.5, Y + 0.5, W - 1.0, H - 1.0, look.control_radius
+		C.set_line_width 1.0
+		C.set_font font("Sans", Size)
+		C.set_color TEXT
+		str V = field_value Name
+		list str Rows = V.split "\n"
+		if Rows.length == 0 {
+			Rows.add ""
+		}
+		double Lh = Size * 1.4
+		double Ty = Name == "copyright" ? Y + 8.0 : Y + (H - Size * 1.25) / 2.0
+		C.clip X + 2.0, Y + 2.0, W - 4.0, H - 4.0
+		if V == "" {
+			str Hint = Name == "title" ? "Untitled" : (Name == "key" ? "G" : (Name == "tempo" ? "76" : (Name == "time" ? "4/4" : "")))
+			C.set_color FAINT
+			C.write X + 12.0, Ty, Hint
+			C.set_color TEXT
+		}
+		long Before = 0
+		for R in Rows.length {
+			C.write X + 10.0, Ty + (double)R * Lh, Rows[R]
+			// the caret, in the row it's in
+			long Ends = Before + Rows[R].length
+			if Has && FCaret >= Before && FCaret <= Ends {
+				long In = FCaret - Before
+				str Part = In > 0 ? Rows[R][0 to In - 1] : ""
+				C.set_color ACCENT
+				C.fill_rectangle X + 10.0 + C.text_width(Part), Ty + (double)R * Lh, 2.0, Size * 1.25
+				C.set_color TEXT
+			}
+			Before = Ends + 1
+		}
+		C.unclip
+		add_zone X, Y, W, H, "field", 0
+		Zones[Zones.length - 1].What = "field:" + Name
+	}
+
+	void draw_label double X, double Y, const str &Words, double Size {
+		C.set_font font("Sans Bold", Size)
+		C.set_color SUBTEXT
+		C.write X, Y, Words
+	}
+
+	// a button with words, lit or not
+	void draw_button double X, double Y, double W, double H, const str &Words, bool Lit, const str &What, double Size {
+		C.set_color Lit ? ACCENT.copy : FIELD.copy
+		C.fill_round_rectangle X, Y, W, H, look.control_radius
+		if !Lit {
+			C.set_color BORDER
+			C.round_rectangle X + 0.5, Y + 0.5, W - 1.0, H - 1.0, look.control_radius
+		}
+		C.set_font font("Sans Bold", Size)
+		C.set_color Lit ? ON_ACCENT.copy : TEXT.copy
+		C.write X + (W - C.text_width(Words)) / 2.0, Y + (H - Size * 1.25) / 2.0, Words
+		add_zone X, Y, W, H, What, 0
+	}
+
+	// ---- on a computer
+
+	void draw_desk double W, double H {
+		double G = look.gap
+		// the bar along the top
+		look.card_at C, 0.0, 0.0, W, BAR_H
+		C.set_color ACCENT
+		C.path 16.0, 14.0, 1.0, "M9 18V5l12-2v13M9 18a3 3 0 1 1-6 0a3 3 0 1 1 6 0M21 16a3 3 0 1 1-6 0a3 3 0 1 1 6 0"
+		C.set_font "Sans Bold 16"
+		C.set_color TEXT
+		C.write 48.0, 16.0, "CabChord"
+		C.set_font "Sans 14"
+		C.set_color SUBTEXT
+		str Name = Path == "" ? "Untitled" : file_of(Path)
+		C.write 140.0, 17.0, look.fitted(C, (Changed ? "• " : "") + Name, W - 640.0)
+		list str Words = {"Print", "Export PDF", "Save", "Open", "New"}
+		list str Whats = {"print", "export", "save", "open", "new"}
+		double X = W - 10.0
+		for I in Words.length {
+			C.set_font "Sans Bold 13"
+			double Bw = C.text_width(Words[I]) + 26.0
+			X -= Bw
+			draw_button X, 10.0, Bw, 32.0, Words[I], Whats[I] == "export", Whats[I], 13.0
+			X -= 6.0
+		}
+		double Top = BAR_H + G
+		double LeftW = W * 0.4 < 470.0 ? W * 0.4 : 470.0
+		LeftW = LeftW < 330.0 ? 330.0 : LeftW
+		draw_left 0.0, Top, LeftW, H - Top
+		draw_preview LeftW + G, Top, W - LeftW - G, H - Top
+	}
+
+	void draw_left double X0, double Y0, double W, double H {
+		look.card_at C, X0, Y0, W, H
+		double X = X0 + PAD
+		double Iw = W - PAD * 2.0
+		double Y = Y0 + PAD
+		draw_label X, Y, "Title", 12.0
+		draw_field X, Y + 18.0, Iw, 34.0, "title", 14.0
+		Y += 62.0
+		draw_label X, Y, "Composers", 12.0
+		draw_field X, Y + 18.0, Iw, 34.0, "composers", 14.0
+		Y += 62.0
+		// the key, tempo, time, and the chords moved
+		double Small = (Iw - 3.0 * 10.0 - 150.0) / 3.0
+		Small = Small < 54.0 ? 54.0 : Small
+		list str Names = {"key", "tempo", "time"}
+		list str Labels = {"Key", "Tempo", "Time"}
+		for I in 3 {
+			double Fx = X + (double)I * (Small + 10.0)
+			draw_label Fx, Y, Labels[I], 12.0
+			draw_field Fx, Y + 18.0, Small, 34.0, Names[I], 14.0
+		}
+		double Tx = X + 3.0 * (Small + 10.0)
+		draw_label Tx, Y, "Transpose", 12.0
+		draw_button Tx, Y + 18.0, 34.0, 34.0, "−", false, "down", 16.0
+		C.set_font "Sans Bold 15"
+		C.set_color TEXT
+		str Sh = shift_label
+		C.write Tx + 34.0 + (56.0 - C.text_width(Sh)) / 2.0, Y + 26.0, Sh
+		draw_button Tx + 90.0, Y + 18.0, 34.0, 34.0, "+", false, "up", 16.0
+		Y += 62.0
+		draw_label X, Y, "Copyright", 12.0
+		draw_field X, Y + 18.0, Iw, 50.0, "copyright", 13.0
+		Y += 80.0
+		// the chart: Chord, Section and Bars, then the chart itself
+		draw_label X, Y + 8.0, "Chart", 12.0
+		list str Tools = {"Bars", "Section", "Chord"}
+		list str Marks = {"| |", "{ }", "[ ]"}
+		list str Whats = {"bars", "section", "chord"}
+		double Bx = X + Iw
+		for I in Tools.length {
+			C.set_font "Mono Bold 12"
+			double Mw = C.text_width Marks[I]
+			C.set_font "Sans Bold 12"
+			double Bw = C.text_width(Tools[I]) + Mw + 30.0
+			Bx -= Bw
+			C.set_color FIELD
+			C.fill_round_rectangle Bx, Y, Bw, 30.0, look.control_radius
+			C.set_color BORDER
+			C.round_rectangle Bx + 0.5, Y + 0.5, Bw - 1.0, 29.0, look.control_radius
+			C.set_font "Mono Bold 12"
+			C.set_color I == 0 ? GOOD.copy : (I == 1 ? WARM.copy : ACCENT.copy)
+			C.write Bx + 10.0, Y + 7.0, Marks[I]
+			C.set_font "Sans Bold 12"
+			C.set_color TEXT
+			C.write Bx + 18.0 + Mw, Y + 7.0, Tools[I]
+			add_zone Bx, Y, Bw, 30.0, Whats[I], 0
+			Bx -= 6.0
+		}
+		Y += 40.0
+		double EdH = Y0 + H - Y - PAD - 26.0
+		C.set_color DESKTOP
+		C.fill_round_rectangle X, Y, Iw, EdH, look.control_radius
+		C.set_color Focus == "chart" ? ACCENT.copy : BORDER.copy
+		C.round_rectangle X + 0.5, Y + 0.5, Iw - 1.0, EdH - 1.0, look.control_radius
+		E.draw C, X + 12.0, Y + 10.0, Iw - 24.0, EdH - 20.0, Focus == "chart"
+		add_zone X, Y, Iw, EdH, "chart", 0
+		C.set_font "Sans 12"
+		C.set_color SUBTEXT
+		C.write X, Y + EdH + 8.0, look.fitted(C, "Put each chord in [ ] just before its syllable: an[A]gel prints as “an - gel”.", Iw)
+	}
+
+	void draw_preview double X0, double Y0, double W, double H {
+		look.card_at C, X0, Y0, W, H
+		C.set_font "Sans Bold 13"
+		C.set_color TEXT
+		C.write X0 + PAD, Y0 + 15.0, "Preview"
+		C.set_font "Sans 13"
+		C.set_color SUBTEXT
+		str Count = Pages.length == 1 ? "1 page · A4" : Pages.length.text + " pages · A4"
+		C.write X0 + PAD + 70.0, Y0 + 15.0, Count
+		// one column or two
+		double Sx = X0 + W - PAD - 150.0
+		C.set_font "Sans Bold 12"
+		C.set_color SUBTEXT
+		C.write Sx - 64.0, Y0 + 16.0, "Columns"
+		draw_button Sx, Y0 + 9.0, 74.0, 30.0, "One", S.Columns != 2, "one", 12.0
+		draw_button Sx + 76.0, Y0 + 9.0, 74.0, 30.0, "Two", S.Columns == 2, "two", 12.0
+		C.set_color BORDER
+		C.fill_rectangle X0 + 1.0, Y0 + 48.0, W - 2.0, 1.0
+		// the pages, one under another
+		double Area = H - 49.0
+		double Scale = (W - 64.0) / PAGE_W
+		Scale = Scale > 1.25 ? 1.25 : Scale
+		double Pw = PAGE_W * Scale
+		double Ph = PAGE_H * Scale
+		double Total = (double)Pages.length * (Ph + 24.0) + 24.0
+		PreviewMost = Total - Area > 0.0 ? Total - Area : 0.0
+		PreviewScroll = PreviewScroll > PreviewMost ? PreviewMost : PreviewScroll
+		PreviewScroll = PreviewScroll < 0.0 ? 0.0 : PreviewScroll
+		C.clip X0 + 1.0, Y0 + 49.0, W - 2.0, Area - 1.0
+		C.set_color DESKTOP
+		C.fill_rectangle X0 + 1.0, Y0 + 49.0, W - 2.0, Area - 1.0
+		double Py = Y0 + 49.0 + 24.0 - PreviewScroll
+		for I in Pages.length {
+			page P = Pages[I].copy
+			if Py + Ph > Y0 && Py < Y0 + H {
+				C.set_color "#00000033"
+				C.fill_rectangle X0 + (W - Pw) / 2.0 + 3.0, Py + 4.0, Pw, Ph
+				draw_paper P, X0 + (W - Pw) / 2.0, Py, Scale
+			}
+			Py += Ph + 24.0
+		}
+		C.unclip
+		add_zone X0, Y0 + 49.0, W, Area, "preview", 0
+	}
+
+	str shift_label {
+		return Shift > 0 ? "+" + Shift.text : Shift.text
+	}
+
+	// ---- on a phone
+
+	void draw_top_bar double W, const str &Title, const str &Left, const str &Right {
+		// Left: "back" or "close"; Right: "details", "done" or ""
+		if Left == "back" {
+			C.set_color TEXT
+			C.set_line_width 2.4
+			C.path 16.0, 22.0, 1.1, "M15 5l-7 7 7 7"
+			C.set_line_width 1.0
+			add_zone 0.0, 8.0, 60.0, 56.0, "back", 0
+		} else if Left == "close" {
+			C.set_color TEXT
+			C.set_line_width 2.4
+			C.path 16.0, 22.0, 1.1, "M6 6l12 12M18 6L6 18"
+			C.set_line_width 1.0
+			add_zone 0.0, 8.0, 60.0, 56.0, "back", 0
+		}
+		C.set_font "Sans Bold 22"
+		C.set_color TEXT
+		C.write 62.0, 23.0, look.fitted(C, Title, W - 140.0)
+		if Right == "details" {
+			C.set_color TEXT
+			C.set_line_width 2.2
+			C.path W - 46.0, 24.0, 1.0, "M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18M12 11v6M12 7.5v.5"
+			C.set_line_width 1.0
+			add_zone W - 64.0, 8.0, 64.0, 56.0, "details", 0
+		} else if Right == "done" {
+			C.set_font "Sans Bold 17"
+			double Bw = C.text_width("Done") + 44.0
+			C.set_color ACCENT
+			C.fill_round_rectangle W - 12.0 - Bw, 12.0, Bw, 48.0, 24.0
+			C.set_color ON_ACCENT
+			C.write W - 12.0 - Bw + 22.0, 25.0, "Done"
+			add_zone W - 12.0 - Bw, 12.0, Bw, 48.0, "back", 0
+		}
+	}
+
+	void draw_tabs double W, double Y {
+		C.set_color FIELD
+		C.fill_round_rectangle 16.0, Y, W - 32.0, 52.0, 26.0
+		double Half = (W - 40.0) / 2.0
+		list str Names = {"Write", "Chart"}
+		list str Whats = {"write", "chart"}
+		for I in 2 {
+			bool On = Screen == Whats[I]
+			double Tx = 20.0 + (double)I * Half
+			if On {
+				C.set_color ACCENT
+				C.fill_round_rectangle Tx, Y + 4.0, Half, 44.0, 22.0
+			}
+			C.set_font "Sans Bold 17"
+			C.set_color On ? ON_ACCENT.copy : TEXT.copy
+			C.write Tx + (Half - C.text_width(Names[I])) / 2.0, Y + 15.0, Names[I]
+			add_zone Tx, Y, Half, 52.0, "tab:" + Whats[I], 0
+		}
+	}
+
+	void draw_songs double W, double H {
+		C.set_color ACCENT
+		C.set_line_width 2.2
+		C.path 18.0, 28.0, 1.25, "M9 18V5l12-2v13M9 18a3 3 0 1 1-6 0a3 3 0 1 1 6 0M21 16a3 3 0 1 1-6 0a3 3 0 1 1 6 0"
+		C.set_line_width 1.0
+		C.set_font "Sans Bold 28"
+		C.set_color TEXT
+		C.write 58.0, 26.0, "CabChord"
+		// the box to find a song in
+		double Sy = 84.0
+		C.set_color FIELD
+		C.fill_round_rectangle 16.0, Sy, W - 32.0, 56.0, 28.0
+		if Focus == "search" {
+			C.set_color ACCENT
+			C.set_line_width 2.0
+			C.round_rectangle 17.0, Sy + 1.0, W - 34.0, 54.0, 27.0
+			C.set_line_width 1.0
+		}
+		C.set_color SUBTEXT
+		C.set_line_width 2.2
+		C.path 32.0, Sy + 16.0, 1.0, "M11 4a7 7 0 1 1 0 14a7 7 0 1 1 0-14M20 20l-4-4"
+		C.set_line_width 1.0
+		C.set_font "Sans 18"
+		if Search == "" && Focus != "search" {
+			C.write 66.0, Sy + 17.0, "Search songs"
+		} else {
+			C.set_color TEXT
+			C.write 66.0, Sy + 17.0, look.fitted(C, Search, W - 110.0)
+			if Focus == "search" {
+				C.set_color ACCENT
+				C.fill_rectangle 66.0 + C.text_width(Search) + 1.0, Sy + 16.0, 2.0, 24.0
+			}
+		}
+		add_zone 16.0, Sy, W - 32.0, 56.0, "field:search", 0
+		C.set_font "Sans Bold 14"
+		C.set_color SUBTEXT
+		C.write 20.0, Sy + 76.0, "SONGS"
+		// the songs
+		double Top = Sy + 104.0
+		double Bottom = H - 104.0
+		list int Shown = shown_songs
+		double RowH = 90.0
+		ListMost = (double)Shown.length * RowH - (Bottom - Top)
+		ListMost = ListMost < 0.0 ? 0.0 : ListMost
+		ListScroll = ListScroll > ListMost ? ListMost : ListScroll
+		C.clip 0.0, Top, W, H - Top
+		if Shown.length == 0 {
+			C.set_font "Sans 17"
+			C.set_color SUBTEXT
+			str None = Library.length == 0 ? "No songs yet. New chart starts one." : "No songs have those words."
+			C.write 20.0, Top + 10.0, look.fitted(C, None, W - 40.0)
+		}
+		for K in Shown.length {
+			entry En = Library[Shown[K]].copy
+			double Ry = Top + (double)K * RowH - ListScroll
+			if Ry + RowH < Top || Ry > H {
+				continue
+			}
+			C.set_color Holding == Shown[K] ? BORDER.copy : CARD.copy
+			C.fill_round_rectangle 16.0, Ry, W - 32.0, 80.0, 18.0
+			C.set_color K == 0 ? ACCENT.copy : TRACK.copy
+			C.fill_round_rectangle 34.0, Ry + 16.0, 48.0, 48.0, 14.0
+			str Kshow = En.Key.trim == "" ? "?" : En.Key.trim
+			C.set_font font("Sans Bold", Kshow.length > 2 ? 15.0 : 19.0)
+			C.set_color K == 0 ? ON_ACCENT.copy : TEXT.copy
+			C.write 58.0 - C.text_width(Kshow) / 2.0, Ry + 28.0, Kshow
+			C.set_font "Sans Bold 19"
+			C.set_color TEXT
+			C.write 98.0, Ry + 17.0, look.fitted(C, En.Title, W - 130.0)
+			list str Bits
+			if En.Tempo.trim != "" {
+				Bits.add En.Tempo.trim + " bpm"
+			}
+			if En.Time.trim != "" {
+				Bits.add En.Time.trim
+			}
+			Bits.add En.Pages == 1 ? "1 page" : En.Pages.text + " pages"
+			if En.Two {
+				Bits.add "two columns"
+			}
+			C.set_font "Sans 15"
+			C.set_color SUBTEXT
+			C.write 98.0, Ry + 45.0, look.fitted(C, Bits.join(" · "), W - 130.0)
+			add_zone 16.0, Ry, W - 32.0, 80.0, "song", Shown[K]
+		}
+		C.unclip
+		// New chart
+		C.set_font "Sans Bold 18"
+		double Nw = C.text_width("New chart") + 78.0
+		double Ny = H - 92.0
+		C.set_color ACCENT
+		C.fill_round_rectangle W - 18.0 - Nw, Ny, Nw, 64.0, 22.0
+		C.set_color ON_ACCENT
+		C.set_line_width 2.6
+		C.path W - 18.0 - Nw + 22.0, Ny + 20.0, 1.0, "M12 5v14M5 12h14"
+		C.set_line_width 1.0
+		C.write W - 18.0 - Nw + 54.0, Ny + 21.0, "New chart"
+		add_zone W - 18.0 - Nw, Ny, Nw, 64.0, "new", 0
+	}
+
+	void draw_write double W, double H {
+		draw_top_bar W, S.Title.trim == "" ? "Untitled" : S.Title.trim, "back", "details"
+		draw_tabs W, 72.0
+		// the details, in a strip (a tap: to change them)
+		double Dy = 138.0
+		C.set_color CARD
+		C.fill_round_rectangle 16.0, Dy, W - 32.0, 52.0, 16.0
+		list str Bits
+		if S.Key.trim != "" {
+			Bits.add "Key " + S.Key.trim
+		}
+		if S.Tempo.trim != "" {
+			Bits.add S.Tempo.trim + " bpm"
+		}
+		if S.Time.trim != "" {
+			Bits.add S.Time.trim
+		}
+		C.set_font "Sans 16"
+		C.set_color TEXT
+		C.write 32.0, Dy + 16.0, look.fitted(C, Bits.length == 0 ? "Key, tempo and time" : Bits.join("  ·  "), W - 100.0)
+		C.set_color SUBTEXT
+		C.set_line_width 2.0
+		C.path W - 52.0, Dy + 15.0, 0.95, "M4 20h4L19 9l-4-4L4 16v4z"
+		C.set_line_width 1.0
+		add_zone 16.0, Dy, W - 32.0, 52.0, "details", 0
+		// the chord bar, along the foot (over the keyboard, when it's up)
+		double BarH = 76.0
+		double By = H - BarH
+		double EdY = Dy + 66.0
+		double EdH = By - EdY - 12.0
+		C.set_color DESKTOP
+		C.fill_round_rectangle 16.0, EdY, W - 32.0, EdH, 16.0
+		C.set_color Focus == "chart" ? ACCENT.copy : BORDER.copy
+		C.round_rectangle 16.5, EdY + 0.5, W - 33.0, EdH - 1.0, 16.0
+		E.draw C, 30.0, EdY + 12.0, W - 60.0, EdH - 24.0, Focus == "chart"
+		add_zone 16.0, EdY, W - 32.0, EdH, "chart", 0
+		draw_chord_bar W, By, BarH
+	}
+
+	void draw_chord_bar double W, double Y, double H {
+		C.set_color CARD
+		C.fill_rectangle 0.0, Y, W, H
+		C.set_color BORDER
+		C.fill_rectangle 0.0, Y, W, 1.0
+		list str Chips = chords_in E.text
+		while Chips.length > 8 {
+			long Last = Chips.length - 1
+			Chips.remove_at Last
+		}
+		Chips.add "[ ]"
+		Chips.add "{ }"
+		Chips.add "|"
+		double X = 10.0
+		for I in Chips.length {
+			str Cp = Chips[I].copy
+			bool Mark = Cp == "[ ]" || Cp == "{ }" || Cp == "|"
+			C.set_font Mark ? "Mono Bold 18" : "Sans Bold 18"
+			double Cw = C.text_width(Cp) + 28.0
+			Cw = Cw < 52.0 ? 52.0 : Cw
+			if X + Cw > W - 6.0 {
+				break
+			}
+			C.set_color Mark ? FIELD.copy : (I == 0 ? ACCENT.copy : TRACK.copy)
+			C.fill_round_rectangle X, Y + 12.0, Cw, 52.0, 14.0
+			C.set_color Cp == "[ ]" ? ACCENT.copy : (Cp == "{ }" ? WARM.copy : (Cp == "|" ? GOOD.copy : (I == 0 ? ON_ACCENT.copy : TEXT.copy)))
+			C.write X + (Cw - C.text_width(Cp)) / 2.0, Y + 27.0, Cp
+			add_zone X, Y + 12.0, Cw, 52.0, "chip:" + Cp, 0
+			X += Cw + 8.0
+		}
+	}
+
+	void draw_chart double W, double H {
+		draw_top_bar W, S.Title.trim == "" ? "Untitled" : S.Title.trim, "back", "details"
+		draw_tabs W, 72.0
+		double Ay = 138.0
+		double Aw = W - 32.0
+		double Ah = H - Ay - 160.0
+		if Pages.length == 0 {
+			return
+		}
+		int Pg = PageAt < 0 ? 0 : (PageAt >= Pages.length ? (int)Pages.length - 1 : PageAt)
+		double Scale = Aw / PAGE_W * Zoom
+		double Pw = PAGE_W * Scale
+		double Ph = PAGE_H * Scale
+		// (kept inside: not panned past its edges)
+		double MostX = Pw - Aw > 0.0 ? Pw - Aw : 0.0
+		double MostY = Ph - Ah > 0.0 ? Ph - Ah : 0.0
+		PanX = PanX < 0.0 ? 0.0 : (PanX > MostX ? MostX : PanX)
+		PanY = PanY < 0.0 ? 0.0 : (PanY > MostY ? MostY : PanY)
+		C.clip 16.0, Ay, Aw, Ah
+		C.set_color DESKTOP
+		C.fill_rectangle 16.0, Ay, Aw, Ah
+		page P = Pages[Pg].copy
+		draw_paper P, 16.0 - PanX, Ay - PanY, Scale
+		C.unclip
+		add_zone 16.0, Ay, Aw, Ah, "page", 0
+		// "1 of 2 ›"
+		if Pages.length > 1 {
+			str Label = (Pg + 1).text + " of " + Pages.length.text
+			C.set_font "Sans Bold 15"
+			double Lw = C.text_width(Label) + 46.0
+			C.set_color "#1b1d22e0"
+			C.fill_round_rectangle 16.0 + Aw - Lw - 10.0, Ay + Ah - 50.0, Lw, 40.0, 20.0
+			C.set_color "#ffffff"
+			C.write 16.0 + Aw - Lw + 6.0, Ay + Ah - 40.0, Label
+			C.set_line_width 2.6
+			C.path 16.0 + Aw - 34.0, Ay + Ah - 38.0, 0.7, "M9 5l7 7-7 7"
+			C.set_line_width 1.0
+			add_zone 16.0 + Aw - Lw - 10.0, Ay + Ah - 50.0, Lw, 40.0, "next page", 0
+		}
+		// the chords moved, and one column or two
+		double Cy = Ay + Ah + 14.0
+		double Tw = W - 32.0 - 128.0
+		C.set_color CARD
+		C.fill_round_rectangle 16.0, Cy, Tw, 56.0, 16.0
+		draw_button 20.0, Cy + 4.0, 48.0, 48.0, "−", false, "down", 20.0
+		draw_button 16.0 + Tw - 52.0, Cy + 4.0, 48.0, 48.0, "+", false, "up", 20.0
+		bool Flats = key_has_flats S.Key, Shift
+		str Key = transpose_chord S.Key.trim, Shift, Flats
+		str Top = Key == "" ? "Transpose" : "Key " + Key
+		str Under = Shift == 0 ? "as written" : shift_label + " semitones"
+		C.set_font "Sans Bold 18"
+		C.set_color TEXT
+		C.write 16.0 + (Tw - C.text_width(Top)) / 2.0, Cy + 9.0, Top
+		C.set_font "Sans 12"
+		C.set_color SUBTEXT
+		C.write 16.0 + (Tw - C.text_width(Under)) / 2.0, Cy + 33.0, Under
+		double Gx = 16.0 + Tw + 10.0
+		C.set_color CARD
+		C.fill_round_rectangle Gx, Cy, 118.0, 56.0, 16.0
+		draw_columns_button Gx + 4.0, Cy + 4.0, false
+		draw_columns_button Gx + 62.0, Cy + 4.0, true
+		// Share PDF
+		double Sy = Cy + 68.0
+		C.set_color ACCENT
+		C.fill_round_rectangle 16.0, Sy, W - 32.0, 58.0, 18.0
+		C.set_font "Sans Bold 18"
+		C.set_color ON_ACCENT
+		double Sw = C.text_width "Share PDF"
+		C.set_line_width 2.2
+		C.path (W - Sw) / 2.0 - 20.0, Sy + 17.0, 1.0, "M12 3v12M7 8l5-5 5 5M5 14v5a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5"
+		C.set_line_width 1.0
+		C.write (W - Sw) / 2.0 + 14.0, Sy + 18.0, "Share PDF"
+		add_zone 16.0, Sy, W - 32.0, 58.0, "share", 0
+	}
+
+	void draw_columns_button double X, double Y, bool Two {
+		bool On = (S.Columns == 2) == Two
+		C.set_color On ? ACCENT.copy : FIELD.copy
+		C.fill_round_rectangle X, Y, 52.0, 48.0, 12.0
+		C.set_color On ? ON_ACCENT.copy : TEXT.copy
+		C.set_line_width 2.0
+		C.path X + 15.0, Y + 13.0, 0.92, Two ? "M3 3h18v18H3zM12 3v18" : "M5 3h14v18H5z"
+		C.set_line_width 1.0
+		add_zone X, Y, 52.0, 48.0, Two ? "two" : "one", 0
+	}
+
+	void draw_details double W, double H {
+		draw_top_bar W, "Song details", "close", "done"
+		double X = 18.0
+		double Iw = W - 36.0
+		double Y = 80.0
+		draw_label X, Y, "Title", 15.0
+		draw_field X, Y + 22.0, Iw, 56.0, "title", 18.0
+		Y += 92.0
+		draw_label X, Y, "Composers", 15.0
+		draw_field X, Y + 22.0, Iw, 56.0, "composers", 18.0
+		Y += 92.0
+		double Third = (Iw - 24.0) / 3.0
+		list str Names = {"key", "tempo", "time"}
+		list str Labels = {"Key", "Tempo", "Time"}
+		for I in 3 {
+			double Fx = X + (double)I * (Third + 12.0)
+			draw_label Fx, Y, Labels[I], 15.0
+			draw_field Fx, Y + 22.0, Third, 56.0, Names[I], 18.0
+		}
+		Y += 92.0
+		draw_label X, Y, "Copyright", 15.0
+		draw_field X, Y + 22.0, Iw, 112.0, "copyright", 17.0
+		Y += 150.0
+		C.set_color CARD
+		C.fill_round_rectangle X, Y, Iw, 68.0, 16.0
+		C.set_font "Sans Bold 18"
+		C.set_color TEXT
+		C.write X + 16.0, Y + 13.0, "Two columns"
+		C.set_font "Sans 14"
+		C.set_color SUBTEXT
+		C.write X + 16.0, Y + 39.0, "Saved with this song"
+		bool On = S.Columns == 2
+		double Kx = X + Iw - 76.0
+		C.set_color On ? ACCENT.copy : TRACK.copy
+		C.fill_round_rectangle Kx, Y + 16.0, 60.0, 36.0, 18.0
+		C.set_color "#ffffff"
+		C.fill_circle On ? Kx + 42.0 : Kx + 18.0, Y + 34.0, 14.0
+		add_zone X, Y, Iw, 68.0, On ? "one" : "two", 0
+	}
+
+	// ---- the phone's songs
+
+	str library_folder {
+		str Dir = directories.save_folder("CabChord") + "/songs"
+		directories.make Dir else {
+			return Dir
+		}
+		return Dir
+	}
+
+	void load_library {
+		Library.clear
+		str Dir = library_folder
+		if !directories.exists(Dir) {
+			return
+		}
+		list entry Found
+		for Name in directories.list Dir {
+			if !Name.ends_with(".chord") {
+				continue
+			}
+			str File = Dir + "/" + Name
+			str Text = files.read File else {
+				continue
+			}
+			song Sg = read_song Text
+			entry En
+			En.Path = File.copy
+			En.Title = Sg.Title.trim == "" ? "Untitled" : Sg.Title.trim
+			En.Key = Sg.Key.copy
+			En.Tempo = Sg.Tempo.copy
+			En.Time = Sg.Time.copy
+			En.Pages = (int)lay_out(Sg, 0).length
+			En.Two = Sg.Columns == 2
+			Found.add En
+		}
+		// (A to Z, by title)
+		while Found.length > 0 {
+			long Best = 0
+			for I in Found.length {
+				if Found[I].Title.lower < Found[Best].Title.lower {
+					Best = I
+				}
+			}
+			Library.add Found[Best].copy
+			Found.remove_at Best
+		}
+	}
+
+	list int shown_songs {
+		list int Out
+		str Want = Search.trim.lower
+		for I in Library.length {
+			if Want == "" || Library[I].Title.lower.contains(Want) {
+				Out.add (int)I
+			}
+		}
+		return Out
+	}
+
+	void save_phone {
+		if Path == "" || !Changed {
+			return
+		}
+		str Where = Path.copy
+		save_to Where
+	}
+
+	void open_entry int I {
+		str File = Library[I].Path.copy
+		open_file File
+		Screen = "write"
+		Focus = ""
+		C.set_typing false
+		tell "screen write, " + S.Title
+	}
+
+	void new_phone_song {
+		new_song
+		str File = library_folder + "/song-" + gui.now_ms.text + ".chord"
+		save_to File
+		Screen = "details"
+		focus_on "title"
+		tell "screen details"
+	}
+
+	void go_songs {
+		save_phone
+		Screen = "songs"
+		Focus = ""
+		C.set_typing false
+		load_library
+		tell "screen songs, songs " + Library.length.text
+	}
+
+	void delete_held {
+		if Holding < 0 || Holding >= Library.length {
+			return
+		}
+		str File = Library[Holding].Path.copy
+		files.delete File else {
+			say "Can't delete it"
+			return
+		}
+		tell "deleted " + File
+		Holding = -1
+		load_library
+		C.redraw
+	}
+
+	// ---- the mouse, and fingers
+
+	str zone_at double X, double Y, int &N {
+		for I in Zones.length {
+			long K = Zones.length - 1 - I
+			zone Z = Zones[K].copy
+			if X >= Z.X && X < Z.X + Z.W && Y >= Z.Y && Y < Z.Y + Z.H {
+				N = Z.N
+				return Z.What.copy
+			}
+		}
+		return ""
+	}
+
+	void clicked {
+		double X = (double)C.mouse_x
+		double Y = (double)C.mouse_y
+		int N = 0
+		str What = zone_at X, Y, N
+		Holding = -1
+		if What.starts_with "field:" {
+			str Name = What[6 to What.length - 1]
+			focus_on Name
+		} else if What == "chart" {
+			if Focus != "chart" {
+				focus_on "chart"
+			}
+			long L = 0
+			long B = 0
+			E.place_at X, Y, L, B
+			E.move_to L, B, gui.shift_held
+			Dragging = !Phone
+			if Phone {
+				C.set_typing true
+				C.fresh_typing
+			}
+		} else if What == "new" {
+			if Phone {
+				new_phone_song
+			} else {
+				new_asked
+			}
+		} else if What == "open" {
+			open_asked
+		} else if What == "save" {
+			save
+		} else if What == "export" {
+			export_asked
+		} else if What == "print" {
+			print_asked
+		} else if What == "share" {
+			share_pdf
+		} else if What == "up" || What == "down" {
+			Shift += What == "up" ? 1 : -1
+			Shift = Shift > 11 ? 11 : (Shift < -11 ? -11 : Shift)
+			PagesStale = true
+			tell "transpose " + Shift.text
+		} else if What == "one" || What == "two" {
+			int Want = What == "two" ? 2 : 1
+			if S.Columns != Want {
+				S.Columns = Want
+				PageAt = 0
+				touched
+				tell "columns " + Want.text
+			}
+		} else if What == "chord" {
+			focus_on "chart"
+			E.wrap_with "[", "]"
+		} else if What == "section" {
+			focus_on "chart"
+			E.wrap_with "{", "}"
+		} else if What == "bars" {
+			focus_on "chart"
+			E.replace_with "| ", false
+		} else if What.starts_with "chip:" {
+			str Cp = What[5 to What.length - 1]
+			if Cp == "[ ]" {
+				E.wrap_with "[", "]"
+			} else if Cp == "{ }" {
+				E.wrap_with "{", "}"
+			} else if Cp == "|" {
+				E.replace_with "| ", false
+			} else {
+				E.replace_with "[" + Cp + "]", false
+			}
+			Focus = "chart"
+			tell "chip " + Cp
+		} else if What == "song" {
+			open_entry N
+		} else if What == "back" {
+			go_back
+		} else if What == "details" {
+			Screen = "details"
+			focus_on ""
+			tell "screen details"
+		} else if What.starts_with "tab:" {
+			Screen = What[4 to What.length - 1]
+			focus_on ""
+			tell "screen " + Screen
+		} else if What == "next page" {
+			flip 1
+		} else if What == "preview" || What == "page" || What == "" {
+			if Phone && Focus != "" {
+				focus_on ""
+			}
+		}
+		C.redraw
+	}
+
+	void go_back {
+		if Screen == "details" {
+			Screen = "write"
+			focus_on ""
+			tell "screen write, " + S.Title
+		} else if Screen == "write" || Screen == "chart" {
+			go_songs
+		}
+	}
+
+	void flip int By {
+		if Pages.length < 2 {
+			return
+		}
+		PageAt = (PageAt + By + (int)Pages.length) % (int)Pages.length
+		PanY = 0.0
+		PanX = 0.0
+		tell "page " + (PageAt + 1).text
+		C.redraw
+	}
+
+	void moved {
+		if Dragging && gui.mouse_held && C.mouse_x >= 0 {
+			long L = 0
+			long B = 0
+			double Mx = (double)C.mouse_x
+			double My = (double)C.mouse_y
+			E.place_at Mx, My, L, B
+			E.move_to L, B, true
+			C.redraw
+		}
+	}
+
+	void released {
+		Dragging = false
+	}
+
+	void wheeled {
+		int N = 0
+		double Mx = (double)C.mouse_x
+		double My = (double)C.mouse_y
+		str What = zone_at Mx, My, N
+		if What == "chart" {
+			E.scroll_rows -(long)(C.wheel_steps * 3.0)
+		} else if What == "preview" {
+			PreviewScroll -= C.wheel_steps * 60.0
+		} else if Phone && Screen == "songs" {
+			ListScroll -= C.wheel_steps * 60.0
+			ListScroll = ListScroll < 0.0 ? 0.0 : (ListScroll > ListMost ? ListMost : ListScroll)
+		}
+		C.redraw
+	}
+
+	void panned {
+		double Dx = C.pan_dx
+		double Dy = C.pan_dy
+		if !Phone {
+			PreviewScroll -= Dy
+		} else if Screen == "songs" {
+			ListScroll -= Dy
+			ListScroll = ListScroll < 0.0 ? 0.0 : (ListScroll > ListMost ? ListMost : ListScroll)
+		} else if Screen == "write" {
+			EdPan -= Dy
+			long Rows = E.LineH > 0.0 ? (long)(EdPan / E.LineH) : 0
+			if Rows != 0 {
+				E.scroll_rows Rows
+				EdPan -= (double)Rows * E.LineH
+			}
+		} else if Screen == "chart" {
+			PanY -= Dy
+			if Zoom > 1.01 {
+				PanX -= Dx
+			} else if !C.flinging {
+				// (a swipe across: the next page, or the one before)
+				SwipeX += Dx
+				if SwipeX < -90.0 || SwipeX > 90.0 {
+					flip SwipeX < 0.0 ? 1 : -1
+					SwipeX = 0.0
+					C.stop_fling
+				}
+			}
+		}
+		C.redraw
+	}
+
+	void pinched {
+		if !Phone || Screen != "chart" {
+			return
+		}
+		double Was = Zoom
+		Zoom *= C.pinch_scale
+		Zoom = Zoom < 1.0 ? 1.0 : (Zoom > 4.0 ? 4.0 : Zoom)
+		// (about the fingers)
+		double Fx = C.pinch_x - 16.0 + PanX
+		double Fy = C.pinch_y - 138.0 + PanY
+		PanX = Fx * Zoom / Was - (C.pinch_x - 16.0)
+		PanY = Fy * Zoom / Was - (C.pinch_y - 138.0)
+		SwipeX = 0.0
+		C.redraw
+	}
+
+	void held {
+		int N = 0
+		double Mx = (double)C.mouse_x
+		double My = (double)C.mouse_y
+		str What = zone_at Mx, My, N
+		if Phone && What == "song" {
+			Holding = N
+			AskedFor = "delete"
+			tell "holding " + Library[N].Title
+			ask "Delete “" + Library[N].Title + "”?", answered
+			C.redraw
+		}
+	}
+
+	// ---- the keys
+
+	void typed {
+		type_in typed_text
+		C.redraw
+	}
+
+	bool one_character const str &K const {
+		if K.length == 0 || K.length > 4 {
+			return false
+		}
+		if K.length > 1 && K.lower != K.upper {
+			return false
+		}
+		return !K.contains("+") || K == "+"
+	}
+
+	void keyed {
+		str K = key
+		if K == "ctrl+s" {
+			save
+		} else if K == "ctrl+S" {
+			save_as
+		} else if K == "ctrl+o" {
+			open_asked
+		} else if K == "ctrl+n" {
+			if Phone {
+				new_phone_song
+			} else {
+				new_asked
+			}
+		} else if K == "ctrl+e" {
+			if Phone {
+				share_pdf
+			} else {
+				export_asked
+			}
+		} else if K == "ctrl+p" {
+			print_asked
+		} else if K == "ctrl+[" {
+			focus_on "chart"
+			E.wrap_with "[", "]"
+		} else if K == "ctrl+]" {
+			focus_on "chart"
+			E.wrap_with "{", "}"
+		} else if K == "escape" && Phone && (Focus == "" || Screen == "details") {
+			go_back
+		} else if K == "escape" && Focus != "" && Focus != "chart" {
+			focus_on Phone ? "" : "chart"
+		} else if K == "space" && Focus != "" {
+			type_in " "
+		} else if Focus == "chart" && E.key_in(K) {
+			E.Changed = E.Changed
+		} else if Focus != "" && Focus != "chart" && field_key(K) {
+			K = K.copy
+		} else if Phone && one_character(K) && Focus != "" {
+			type_in K
+		} else if Phone && Focus == "" && Screen == "songs" && one_character(K) {
+			focus_on "search"
+			type_in K
+		} else if Phone && Screen == "songs" && Focus == "" && (K == "down" || K == "enter") {
+			list int Shown = shown_songs
+			if Shown.length > 0 {
+				open_entry Shown[0]
+			}
+		}
+		if E.Changed {
+			E.Changed = false
+			touched
+		}
+		C.redraw
+	}
+}
+
+// ---- small helpers
+
+// a name for a file, from a title: its letters, digits, spaces and dashes
+str file_name const str &Title {
+	str T = Title.trim
+	str Out = ""
+	for I in T.length {
+		char Ch = T[I]
+		int N = (int)Ch & 255
+		if (N >= 48 && N <= 57) || (N >= 65 && N <= 90) || (N >= 97 && N <= 122) || Ch == ' ' || Ch == '-' || Ch == '_' || N >= 128 {
+			Out = Out + T[I to I]
+		}
+	}
+	return Out.trim == "" ? "Untitled" : Out.trim
+}
+
+str file_of const str &Path {
+	long Slash = -1
+	for I in Path.length {
+		if Path[I] == '/' {
+			Slash = I
+		}
+	}
+	return Slash >= 0 && Slash + 1 < Path.length ? Path[Slash + 1 to Path.length - 1] : Path.copy
+}
+
+// a grey, as a colour: 0 black, 1 white
+str grey_hex double G {
+	int V = (int)(G * 255.0 + 0.5)
+	V = V < 0 ? 0 : (V > 255 ? 255 : V)
+	str Digits = "0123456789abcdef"
+	long Hi = V / 16
+	long Lo = V % 16
+	str Two = Digits[Hi to Hi] + Digits[Lo to Lo]
+	return "#" + Two + Two + Two
+}
+
+// cabchord --pdf SONG.chord OUT.pdf [SEMITONES]: a song's PDF made, with no window
+int make_pdf str Argv[], int Argc {
+	str In = Argv[2].copy
+	str Out = Argv[3].copy
+	int By = Argc > 4 ? Argv[4].to_int : 0
+	str Text = files.read In else {
+		println "Can't read " + In
+		return 1
+	}
+	song Sg = read_song Text
+	files.write Out, song_pdf(Sg, By) else {
+		println "Can't write " + Out
+		return 1
+	}
+	println Out + ": " + lay_out(Sg, By).length.text + " pages"
+	return 0
+}
+
+int main int Argc, str Argv[] {
+	if Argc > 3 && Argv[1] == "--pdf" {
+		return make_pdf Argv, Argc
+	}
+	cabchord W
+	if Argc > 1 && Argv[1].length > 0 {
+		str File = Argv[1].copy
+		if !File.starts_with("/") {
+			File = directories.current + "/" + File
+		}
+		W.Opening = File
+	}
+	W.run
+	return 0
+}
