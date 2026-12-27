@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=CabChord
+GenericName=Chord charts
+Comment=Chord charts written, and printed as PDFs
+Exec=cabchord %f
+Icon=cabchord
+Terminal=false
+Categories=AudioVideo;Audio;Music;
+MimeType=text/x-chordpro;
+StartupWMClass=cabchord

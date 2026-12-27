@@ -1,0 +1,671 @@
+// editor.cby -- the chart, typed: its lines, the caret, what's chosen,
+// Ctrl+Z, and drawing it with its chords coloured ([G] in the accent,
+// {Verse 1} warm, a line of bars green). Long lines wrap, so a phone's
+// narrow screen shows the whole of each.
+
+use gui
+use look
+
+// a change, for Ctrl+Z: at Line and Col, Removed taken out and Added put in
+struct edit {
+	long Line
+	long Col
+	str Removed
+	str Added
+	long Group                // (typing in a row: undone together)
+}
+
+object chart_editor {
+	list str Lines
+	long Line                 // the caret: its line, and its byte in it
+	long Col
+	long AnchorLine           // the choice's other end (the same as the caret: nothing chosen)
+	long AnchorCol
+	list edit Undos
+	list edit Redos
+	long Group
+	bool Typing               // (the last change was a letter typed: the next joins it)
+	bool Changed              // (since the owner last looked: it clears it)
+	// where it was drawn, and its rows (each a line's part: its line and first byte)
+	double X0
+	double Y0
+	double W0
+	double H0
+	double CharW
+	double LineH
+	long MaxCols
+	long TopRow
+	list long RowLine
+	list long RowStart
+	double Size = 13.0
+
+	void set_text const str &Text {
+		list str Parts = Text.replace("\r\n", "\n").replace("\t", "    ").split "\n"
+		Lines = Parts
+		if Lines.length == 0 {
+			Lines.add ""
+		}
+		Line = 0
+		Col = 0
+		AnchorLine = 0
+		AnchorCol = 0
+		TopRow = 0
+		Undos.clear
+		Redos.clear
+	}
+
+	str text const {
+		return Lines.join "\n"
+	}
+
+	// ---- taking out and putting in, each kept for Ctrl+Z
+
+	str between long L1, long C1, long L2, long C2 const {
+		if L1 == L2 {
+			return C2 > C1 ? Lines[L1][C1 to C2 - 1] : ""
+		}
+		str Out = Lines[L1].length > C1 ? Lines[L1][C1 to Lines[L1].length - 1] : ""
+		for L in L1 + 1 to L2 - 1 {
+			Out = Out + "\n" + Lines[L]
+		}
+		str Last = C2 > 0 ? Lines[L2][0 to C2 - 1] : ""
+		return Out + "\n" + Last
+	}
+
+	void take_out long L1, long C1, long L2, long C2 {
+		str Before = C1 > 0 ? Lines[L1][0 to C1 - 1] : ""
+		str After = C2 < Lines[L2].length ? Lines[L2][C2 to Lines[L2].length - 1] : ""
+		Lines[L1] = Before + After
+		long Gone = L2 - L1
+		for I in Gone {
+			Lines.remove_at L1 + 1
+		}
+		Changed = true
+	}
+
+	void put_in long L, long C0, const str &Text, long &EndLine, long &EndCol {
+		str Before = C0 > 0 ? Lines[L][0 to C0 - 1] : ""
+		str After = C0 < Lines[L].length ? Lines[L][C0 to Lines[L].length - 1] : ""
+		list str Parts = Text.split "\n"
+		if Parts.length == 0 {
+			Parts.add ""
+		}
+		if Parts.length == 1 {
+			Lines[L] = Before + Parts[0] + After
+			EndLine = L
+			EndCol = Before.length + Parts[0].length
+		} else {
+			Lines[L] = Before + Parts[0]
+			for I in 1 to Parts.length - 1 {
+				Lines.insert L + I, Parts[I].copy
+			}
+			long LastAt = L + Parts.length - 1
+			EndLine = LastAt
+			EndCol = Lines[LastAt].length
+			Lines[LastAt] = Lines[LastAt] + After
+		}
+		Changed = true
+	}
+
+	void order long &L1, long &C1, long &L2, long &C2 const {
+		L1 = Line
+		C1 = Col
+		L2 = AnchorLine
+		C2 = AnchorCol
+		if L2 < L1 || (L2 == L1 && C2 < C1) {
+			L1 = AnchorLine
+			C1 = AnchorCol
+			L2 = Line
+			C2 = Col
+		}
+	}
+
+	// the choice taken out and Text put in its place (or at the caret)
+	void replace_with const str &Text, bool Typed {
+		long L1 = 0
+		long C1 = 0
+		long L2 = 0
+		long C2 = 0
+		order L1, C1, L2, C2
+		str Removed = between L1, C1, L2, C2
+		if Removed.length == 0 && Text.length == 0 {
+			return
+		}
+		if Removed.length > 0 {
+			take_out L1, C1, L2, C2
+		}
+		long EndL = L1
+		long EndC = C1
+		if Text.length > 0 {
+			put_in L1, C1, Text, EndL, EndC
+		}
+		bool Join = Typed && Typing && Removed.length == 0 && Undos.length > 0 && Text != " " && Text != "\n"
+		if Join {
+			edit Last = Undos[Undos.length - 1].copy
+			list str LastParts = Last.Added.split "\n"
+			long LastEndLine = Last.Line + LastParts.length - 1
+			long LastEndCol = LastParts.length == 1 ? Last.Col + Last.Added.length : LastParts[LastParts.length - 1].length
+			Join = LastEndLine == L1 && LastEndCol == C1
+		}
+		if !Join {
+			Group++
+		}
+		Undos.add edit{.Line = L1, .Col = C1, .Removed = Removed, .Added = Text.copy, .Group = Group}
+		Redos.clear
+		Typing = Typed
+		Line = EndL
+		Col = EndC
+		AnchorLine = EndL
+		AnchorCol = EndC
+		show_caret
+	}
+
+	// a pair put in round the caret (or what's chosen): [ and ], the caret between
+	void wrap_with const str &Open, const str &Close {
+		str Inside = chosen_text
+		replace_with Open + Inside + Close, false
+		if Inside.length == 0 {
+			Col = Col - Close.length
+			AnchorCol = Col
+		}
+	}
+
+	void undo {
+		if Undos.length == 0 {
+			return
+		}
+		long G = Undos[Undos.length - 1].Group
+		while Undos.length > 0 && Undos[Undos.length - 1].Group == G {
+			edit E = Undos[Undos.length - 1].copy
+			long LastUndos = Undos.length - 1
+			Undos.remove_at LastUndos
+			list str Parts = E.Added.split "\n"
+			long EndLine = E.Line + (Parts.length > 0 ? Parts.length - 1 : 0)
+			long EndCol = Parts.length <= 1 ? E.Col + E.Added.length : Parts[Parts.length - 1].length
+			if E.Added.length > 0 {
+				take_out E.Line, E.Col, EndLine, EndCol
+			}
+			long EndL = E.Line
+			long EndC = E.Col
+			if E.Removed.length > 0 {
+				put_in E.Line, E.Col, E.Removed, EndL, EndC
+			}
+			Line = EndL
+			Col = EndC
+			AnchorLine = E.Line
+			AnchorCol = E.Col
+			Redos.add E
+		}
+		Typing = false
+		show_caret
+	}
+
+	void redo {
+		if Redos.length == 0 {
+			return
+		}
+		long G = Redos[Redos.length - 1].Group
+		while Redos.length > 0 && Redos[Redos.length - 1].Group == G {
+			edit E = Redos[Redos.length - 1].copy
+			long LastRedos = Redos.length - 1
+			Redos.remove_at LastRedos
+			list str Parts = E.Removed.split "\n"
+			long EndLine = E.Line + (Parts.length > 0 ? Parts.length - 1 : 0)
+			long EndCol = Parts.length <= 1 ? E.Col + E.Removed.length : Parts[Parts.length - 1].length
+			if E.Removed.length > 0 {
+				take_out E.Line, E.Col, EndLine, EndCol
+			}
+			long EndL = E.Line
+			long EndC = E.Col
+			if E.Added.length > 0 {
+				put_in E.Line, E.Col, E.Added, EndL, EndC
+			}
+			Line = EndL
+			Col = EndC
+			AnchorLine = EndL
+			AnchorCol = EndC
+			Undos.add E
+		}
+		Typing = false
+		show_caret
+	}
+
+	// ---- choosing, and moving
+
+	bool chosen_any const {
+		return Line != AnchorLine || Col != AnchorCol
+	}
+
+	str chosen_text const {
+		if !chosen_any {
+			return ""
+		}
+		long L1 = 0
+		long C1 = 0
+		long L2 = 0
+		long C2 = 0
+		order L1, C1, L2, C2
+		return between L1, C1, L2, C2
+	}
+
+	void move_to long L, long C0, bool Choosing {
+		L = L < 0 ? 0 : (L >= Lines.length ? Lines.length - 1 : L)
+		C0 = C0 < 0 ? 0 : (C0 > Lines[L].length ? Lines[L].length : C0)
+		Line = L
+		Col = C0
+		if !Choosing {
+			AnchorLine = L
+			AnchorCol = C0
+		}
+		Typing = false
+		show_caret
+	}
+
+	void choose_all {
+		AnchorLine = 0
+		AnchorCol = 0
+		Line = Lines.length - 1
+		Col = Lines[Line].length
+	}
+
+	// the keys an editor takes (true: it took it); Shift chooses as it moves
+	bool key_in const str &K {
+		bool Shift = K.starts_with("shift+") || K.starts_with("ctrl+shift+")
+		bool Ctrl = K.starts_with "ctrl+"
+		str Bare = K.replace("ctrl+", "").replace "shift+", ""
+		if K == "ctrl+z" {
+			undo
+		} else if K == "ctrl+y" || K == "ctrl+Z" {
+			redo
+		} else if K == "ctrl+a" {
+			choose_all
+		} else if K == "ctrl+c" {
+			if chosen_any {
+				gui.set_clipboard chosen_text
+			}
+		} else if K == "ctrl+x" {
+			if chosen_any {
+				gui.set_clipboard chosen_text
+				replace_with "", false
+			}
+		} else if K == "ctrl+v" {
+			str Pasted = gui.clipboard.replace("\r\n", "\n").replace "\t", "    "
+			if Pasted.length > 0 {
+				Group++
+				Typing = false
+				replace_with Pasted, false
+			}
+		} else if K == "enter" || K == "shift+enter" {
+			Group++
+			replace_with "\n", false
+		} else if K == "tab" {
+			replace_with "    ", true
+		} else if K == "backspace" || K == "ctrl+backspace" {
+			if !chosen_any {
+				if Col > 0 {
+					AnchorCol = Ctrl ? word_left(Line, Col) : before_letter(Lines[Line], Col)
+				} else if Line > 0 {
+					AnchorLine = Line - 1
+					AnchorCol = Lines[Line - 1].length
+				}
+			}
+			replace_with "", false
+		} else if K == "delete" || K == "ctrl+delete" {
+			if !chosen_any {
+				if Col < Lines[Line].length {
+					AnchorCol = Ctrl ? word_right(Line, Col) : after_letter(Lines[Line], Col)
+				} else if Line < Lines.length - 1 {
+					AnchorLine = Line + 1
+					AnchorCol = 0
+				}
+			}
+			replace_with "", false
+		} else if Bare == "left" {
+			if Col > 0 {
+				move_to Line, Ctrl ? word_left(Line, Col) : before_letter(Lines[Line], Col), Shift
+			} else if Line > 0 {
+				move_to Line - 1, Lines[Line - 1].length, Shift
+			}
+		} else if Bare == "right" {
+			if Col < Lines[Line].length {
+				move_to Line, Ctrl ? word_right(Line, Col) : after_letter(Lines[Line], Col), Shift
+			} else if Line < Lines.length - 1 {
+				move_to Line + 1, 0, Shift
+			}
+		} else if Bare == "up" {
+			move_rows -1, Shift
+		} else if Bare == "down" {
+			move_rows 1, Shift
+		} else if Bare == "page_up" {
+			move_rows -rows_shown, Shift
+		} else if Bare == "page_down" {
+			move_rows rows_shown, Shift
+		} else if Bare == "home" {
+			if Ctrl {
+				move_to 0, 0, Shift
+			} else {
+				move_to Line, 0, Shift
+			}
+		} else if Bare == "end" {
+			if Ctrl {
+				move_to Lines.length - 1, Lines[Lines.length - 1].length, Shift
+			} else {
+				move_to Line, Lines[Line].length, Shift
+			}
+		} else if K == "escape" {
+			if !chosen_any {
+				return false
+			}
+			AnchorLine = Line
+			AnchorCol = Col
+		} else {
+			return false
+		}
+		return true
+	}
+
+	long word_left long L, long B const {
+		str T = Lines[L].copy
+		long I = B
+		while I > 0 && !word_char(T[I - 1]) {
+			I--
+		}
+		while I > 0 && word_char(T[I - 1]) {
+			I--
+		}
+		return I
+	}
+
+	long word_right long L, long B const {
+		str T = Lines[L].copy
+		long I = B
+		while I < T.length && !word_char(T[I]) {
+			I++
+		}
+		while I < T.length && word_char(T[I]) {
+			I++
+		}
+		return I
+	}
+
+	// ---- its rows: each line wrapped to fit, at a space where it can be
+
+	void make_rows {
+		RowLine.clear
+		RowStart.clear
+		long Most = MaxCols < 8 ? 8 : MaxCols
+		for L in Lines.length {
+			str T = Lines[L].copy
+			long Start = 0
+			RowLine.add L
+			RowStart.add 0
+			long Cols = 0
+			long LastSpace = -1
+			long I = 0
+			while I < T.length {
+				long N = after_letter T, I
+				if T[I] == ' ' {
+					LastSpace = N
+				}
+				Cols++
+				if Cols > Most {
+					long Break = LastSpace > Start ? LastSpace : I
+					RowLine.add L
+					RowStart.add Break
+					Start = Break
+					Cols = letters_between T, Break, N
+					LastSpace = -1
+				}
+				I = N
+			}
+		}
+	}
+
+	// the row the caret's on
+	long row_of long L, long B const {
+		long Found = 0
+		for R in RowLine.length {
+			if RowLine[R] == L && RowStart[R] <= B {
+				Found = R
+			}
+			if RowLine[R] > L {
+				break
+			}
+		}
+		return Found
+	}
+
+	long row_end long R const {
+		long L = RowLine[R]
+		if R + 1 < RowLine.length && RowLine[R + 1] == L {
+			return RowStart[R + 1]
+		}
+		return Lines[L].length
+	}
+
+	long rows_shown const {
+		long N = LineH > 0.0 ? (long)(H0 / LineH) : 10
+		return N < 1 ? 1 : N
+	}
+
+	// up or down a number of rows, at the same column if it can be
+	void move_rows long By, bool Choosing {
+		if RowLine.length == 0 {
+			make_rows
+		}
+		long R = row_of Line, Col
+		long Column = letters_between Lines[Line], RowStart[R], Col
+		long To = R + By
+		To = To < 0 ? 0 : (To >= RowLine.length ? RowLine.length - 1 : To)
+		long L = RowLine[To]
+		long B = byte_after_letters Lines[L], RowStart[To], Column
+		long End = row_end To
+		B = B > End ? End : B
+		// (not past a wrapped row's end, onto the next)
+		if B == End && To + 1 < RowLine.length && RowLine[To + 1] == L && End > RowStart[To] {
+			B = before_letter Lines[L], End
+		}
+		move_to L, B, Choosing
+	}
+
+	// the caret kept on the screen
+	void show_caret {
+		if RowLine.length == 0 || LineH <= 0.0 {
+			return
+		}
+		make_rows
+		long R = row_of Line, Col
+		long Shown = rows_shown
+		if R < TopRow {
+			TopRow = R
+		} else if R >= TopRow + Shown {
+			TopRow = R - Shown + 1
+		}
+	}
+
+	void scroll_rows long By {
+		TopRow += By
+		long Most = RowLine.length - rows_shown
+		TopRow = TopRow > Most ? Most : TopRow
+		TopRow = TopRow < 0 ? 0 : TopRow
+	}
+
+	// the line and byte under a point
+	void place_at double X, double Y, long &L, long &B {
+		if RowLine.length == 0 {
+			make_rows
+		}
+		long R = TopRow + (long)((Y - Y0) / LineH)
+		R = R < 0 ? 0 : (R >= RowLine.length ? RowLine.length - 1 : R)
+		L = RowLine[R]
+		long Want = (long)((X - X0) / CharW + 0.5)
+		Want = Want < 0 ? 0 : Want
+		B = byte_after_letters Lines[L], RowStart[R], Want
+		long End = row_end R
+		B = B > End ? End : B
+	}
+
+	// ---- drawing
+
+	str ink_of const str &Kind const {
+		if Kind == "chord" {
+			return ACCENT.copy
+		} else if Kind == "section" {
+			return WARM.copy
+		} else if Kind == "bars" {
+			return GOOD.copy
+		} else if Kind == "detail" {
+			return SUBTEXT.copy
+		}
+		return TEXT.copy
+	}
+
+	// what each byte of a line is: "chord", "section", "bars", "detail" or "" (one letter a byte)
+	str kinds_of const str &T const {
+		str Out = ""
+		str Trimmed = T.trim
+		if Trimmed.starts_with("{") && Trimmed.ends_with("}") {
+			bool Detail = Trimmed.contains ":"
+			return (Detail ? "d" : "s").repeat((int)T.length)
+		}
+		if Trimmed.starts_with "|" {
+			return "b".repeat((int)T.length)
+		}
+		bool In = false
+		for I in T.length {
+			if T[I] == '[' {
+				In = true
+			}
+			Out = Out + (In ? "c" : " ")
+			if T[I] == ']' {
+				In = false
+			}
+		}
+		return Out
+	}
+
+	// drawn in a box: its rows, the choice, the caret (Caret: whether it has the keys)
+	void draw gui.canvas &C, double X, double Y, double W, double H, bool Caret {
+		X0 = X
+		Y0 = Y
+		W0 = W
+		H0 = H
+		C.set_font "Mono " + ((int)Size).text
+		C.set_font_size Size
+		CharW = C.text_width("MMMMMMMMMM") / 10.0
+		LineH = (double)(int)(Size * 1.6)
+		MaxCols = (long)(W / CharW) - 1
+		make_rows
+		scroll_rows 0
+		long L1 = 0
+		long C1 = 0
+		long L2 = 0
+		long C2 = 0
+		order L1, C1, L2, C2
+		bool Any = chosen_any
+		C.clip X - 4.0, Y, W + 8.0, H
+		long Shown = rows_shown + 1
+		for K in Shown {
+			long R = TopRow + K
+			if R >= RowLine.length {
+				break
+			}
+			long L = RowLine[R]
+			long From = RowStart[R]
+			long Upto = row_end R
+			double Ry = Y + (double)K * LineH
+			str T = Lines[L].copy
+			// what's chosen on it
+			if Any && L >= L1 && L <= L2 {
+				long SelFrom = L == L1 ? C1 : 0
+				long SelUpto = L == L2 ? C2 : T.length + 1
+				long A = SelFrom > From ? SelFrom : From
+				long B = SelUpto < Upto ? SelUpto : Upto
+				if L != L2 && Upto == T.length {
+					B = B > Upto ? Upto : B
+				}
+				if B > A || (L < L2 && Upto == T.length && SelUpto > Upto) {
+					double Ax = X + (double)letters_between(T, From, A) * CharW
+					double Bw = (double)letters_between(T, A, B) * CharW + (L < L2 && Upto == T.length ? CharW * 0.5 : 0.0)
+					C.set_color ACCENT
+					C.fill_rectangle Ax, Ry, Bw, LineH
+				}
+			}
+			// its text, a run of a kind at a time
+			str Kinds = kinds_of T
+			long At = From
+			while At < Upto {
+				char Kd = Kinds[At]
+				long Ends = At
+				while Ends < Upto && Kinds[Ends] == Kd {
+					Ends = after_letter T, Ends
+				}
+				str Kind = Kd == 'c' ? "chord" : (Kd == 's' ? "section" : (Kd == 'b' ? "bars" : (Kd == 'd' ? "detail" : "")))
+				bool Bold = Kind == "chord" || Kind == "section"
+				C.set_font (Bold ? "Mono Bold " : "Mono ") + ((int)Size).text
+				C.set_font_size Size
+				bool OnChoice = Any && (L > L1 || (L == L1 && At >= C1)) && (L < L2 || (L == L2 && At < C2))
+				C.set_color OnChoice ? ON_ACCENT.copy : ink_of(Kind)
+				str Part = T[At to Ends - 1]
+				C.write X + (double)letters_between(T, From, At) * CharW, Ry + (LineH - Size * 1.25) / 2.0, Part
+				At = Ends
+			}
+		}
+		if Caret && Line < Lines.length {
+			long R = row_of Line, Col
+			if R >= TopRow && R < TopRow + Shown {
+				double Cx = X + (double)letters_between(Lines[Line], RowStart[R], Col) * CharW
+				C.set_color ACCENT
+				C.fill_rectangle Cx - 1.0, Y + (double)(R - TopRow) * LineH + 2.0, 2.0, LineH - 4.0
+			}
+		}
+		C.unclip
+	}
+}
+
+// ---- letters, in a text of UTF-8 (a letter can be several bytes)
+
+long after_letter const str &T, long I {
+	long N = I + 1
+	while N < T.length && ((int)T[N] & 0xC0) == 0x80 {
+		N++
+	}
+	return N
+}
+
+long before_letter const str &T, long I {
+	long N = I - 1
+	while N > 0 && ((int)T[N] & 0xC0) == 0x80 {
+		N--
+	}
+	return N < 0 ? 0 : N
+}
+
+long letters_between const str &T, long From, long Upto {
+	long N = 0
+	long I = From
+	long End = Upto < T.length ? Upto : T.length
+	while I < End {
+		if ((int)T[I] & 0xC0) != 0x80 {
+			N++
+		}
+		I++
+	}
+	return N
+}
+
+// the byte a number of letters after From
+long byte_after_letters const str &T, long From, long Count {
+	long I = From
+	long N = 0
+	while I < T.length && N < Count {
+		I = after_letter T, I
+		N++
+	}
+	return I
+}
+
+bool word_char char C {
+	int N = (int)C & 255
+	return (N >= 48 && N <= 57) || (N >= 65 && N <= 90) || (N >= 97 && N <= 122) || N >= 128 || C == '_' || C == '\''
+}

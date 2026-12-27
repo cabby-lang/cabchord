@@ -1,0 +1,438 @@
+// song.cby -- a song as CabChord keeps it: its details, and its chart
+// written with each chord in square brackets just before the syllable it
+// falls on.
+//
+//	{title: Morning Light}
+//	{composers: Thomas Whalan | Someone Else}
+//	{key: G}
+//	{tempo: 76}
+//	{time: 4/4}
+//	{copyright: © 2026 Thomas Whalan}       (as many lines as it needs)
+//	{columns: 2}                           (two columns: left out for one)
+//
+//	{Verse 1}
+//	[G]Every morning [C]light comes [G]streaming
+//	Like an an[C]gel [G]singing
+//	| G | C | Em | D |
+//
+// A line that's only {a name} starts a section. A line starting | is a
+// line of bars, a chord (or nothing) in each. A chord inside a word splits
+// it with a hyphen on the chart: an[C]gel is "an - gel".
+//
+// A ChordPro file's directives are read too: {t:}, {st:} and {subtitle:}
+// (the composers), {start_of_verse: Verse 1} (and chorus, bridge, tab,
+// grid, and their short names) and {comment: Bridge} start sections, and
+// the ends of sections are passed over.
+
+// a part of a lyric line: a chord, and the words it's over (the words before
+// a line's first chord have none)
+struct seg {
+	str Chord
+	str Text
+}
+
+// a line of a chart: "lyric" (its parts), or "bars" (a chord, or "", in each)
+struct sline {
+	str Kind
+	list seg Segs
+	list str Cells
+	bool HasChord
+}
+
+struct section {
+	str Name
+	list sline Lines
+}
+
+struct song {
+	str Title
+	str Composers
+	str Key
+	str Tempo
+	str Time
+	list str Copyright
+	int Columns
+	str Body                 // the chart, as it's written (no details)
+}
+
+// ---- reading and writing a song's file
+
+song read_song const str &Text {
+	song S
+	S.Columns = 1
+	list str Lines = Text.replace("\r\n", "\n").split "\n"
+	list str Kept
+	for L in Lines {
+		str T = L.trim
+		str Name = ""
+		str Value = ""
+		if directive T, Name, Value {
+			if Name == "title" || Name == "t" {
+				S.Title = Value.copy
+				continue
+			}
+			if Name == "composers" || Name == "composer" || Name == "subtitle" || Name == "st" || Name == "artist" {
+				S.Composers = Value.copy
+				continue
+			}
+			if Name == "key" {
+				S.Key = Value.copy
+				continue
+			}
+			if Name == "tempo" {
+				S.Tempo = Value.copy
+				continue
+			}
+			if Name == "time" {
+				S.Time = Value.copy
+				continue
+			}
+			if Name == "copyright" {
+				S.Copyright.add Value.copy
+				continue
+			}
+			if Name == "columns" {
+				S.Columns = Value.trim == "2" ? 2 : 1
+				continue
+			}
+		}
+		Kept.add L.copy
+	}
+	// (blank lines before the chart and after it: not the chart's)
+	while Kept.length > 0 && Kept[0].trim == "" {
+		Kept.remove_at 0
+	}
+	while Kept.length > 0 && Kept[Kept.length - 1].trim == "" {
+		long Last = Kept.length - 1
+		Kept.remove_at Last
+	}
+	S.Body = Kept.join "\n"
+	return S
+}
+
+str write_song const song &S {
+	str Out = ""
+	if S.Title != "" {
+		Out = Out + "{title: " + S.Title + "}\n"
+	}
+	if S.Composers != "" {
+		Out = Out + "{composers: " + S.Composers + "}\n"
+	}
+	if S.Key != "" {
+		Out = Out + "{key: " + S.Key + "}\n"
+	}
+	if S.Tempo != "" {
+		Out = Out + "{tempo: " + S.Tempo + "}\n"
+	}
+	if S.Time != "" {
+		Out = Out + "{time: " + S.Time + "}\n"
+	}
+	for C in S.Copyright {
+		Out = Out + "{copyright: " + C + "}\n"
+	}
+	if S.Columns == 2 {
+		Out = Out + "{columns: 2}\n"
+	}
+	return Out + "\n" + S.Body + "\n"
+}
+
+// {name: value}: true, with its name (small letters) and value
+bool directive const str &T, str &Name, str &Value {
+	if T.length < 3 || T[0] != '{' || T[T.length - 1] != '}' {
+		return false
+	}
+	str Inside = T[1 to T.length - 2]
+	long Colon = Inside.find ":"
+	if Colon < 1 {
+		return false
+	}
+	Name = Inside[0 to Colon - 1].trim.lower
+	Value = Colon + 1 < Inside.length ? Inside[Colon + 1 to Inside.length - 1].trim : ""
+	return true
+}
+
+// ---- the chart, read
+
+// the sections of a chart (lines before the first heading: a section with no name)
+list section read_chart const str &Body, int Shift, bool Flats {
+	list section Out
+	section Cur
+	bool Open = false
+	for Raw in Body.split "\n" {
+		str L = trimmed_end Raw.replace("\r", "")
+		str T = L.trim
+		str Heading = ""
+		if heading_of T, Heading {
+			if Open {
+				Out.add Cur
+			}
+			section Next
+			Next.Name = Heading.copy
+			Cur = Next
+			Open = true
+			continue
+		}
+		if T == "" || skipped(T) {
+			continue
+		}
+		if !Open {
+			section First
+			Cur = First
+			Open = true
+		}
+		if T[0] == '|' {
+			Cur.Lines.add bars_line(T, Shift, Flats)
+		} else {
+			Cur.Lines.add lyric_line(L, Shift, Flats)
+		}
+	}
+	if Open {
+		Out.add Cur
+	}
+	return Out
+}
+
+// a line that starts a section: {Verse 1}, {start_of_chorus: Chorus}, {comment: Bridge}
+bool heading_of const str &T, str &Heading {
+	if T.length < 3 || T[0] != '{' || T[T.length - 1] != '}' {
+		return false
+	}
+	str Name = ""
+	str Value = ""
+	if !directive(T, Name, Value) {
+		Heading = T[1 to T.length - 2].trim
+		return Heading.length > 0
+	}
+	list str Starts = {"start_of_verse", "sov", "start_of_chorus", "soc", "start_of_bridge", "sob", "start_of_tab", "sot", "start_of_grid", "sog",
+		"comment", "c", "comment_bold", "cb", "comment_italic", "ci"}
+	if Starts.find(Name) >= 0 {
+		Heading = Value.copy
+		if Heading == "" {
+			Heading = Name.contains("chorus") || Name == "soc" ? "Chorus" : (Name.contains("bridge") || Name == "sob" ? "Bridge" : "Verse")
+		}
+		return true
+	}
+	return false
+}
+
+// a ChordPro directive with no place on the chart: {end_of_verse}, {sov} with no name
+bool skipped const str &T {
+	if T.length < 2 || T[0] != '{' || T[T.length - 1] != '}' {
+		return false
+	}
+	str Name = T[1 to T.length - 2].trim.lower
+	long Colon = Name.find ":"
+	if Colon >= 0 {
+		return true
+	}
+	return Name.starts_with("end_of") || Name == "eov" || Name == "eoc" || Name == "eob" || Name == "eot" || Name == "eog" || Name == "sov" || Name == "soc" ||
+		Name == "sob" || Name == "start_of_verse" || Name == "start_of_chorus" || Name == "start_of_bridge"
+}
+
+sline bars_line const str &T, int Shift, bool Flats {
+	sline Out
+	Out.Kind = "bars"
+	list str Parts = T.split "|"
+	// (the first is before the first bar line; the last, after the last, if anything)
+	long Upto = Parts.length - 1
+	if Parts[Parts.length - 1].trim != "" {
+		Upto = Parts.length
+	}
+	for I in 1 to Upto - 1 {
+		str Cell = Parts[I].trim.replace("[", "").replace "]", ""
+		Out.Cells.add transpose_chord(Cell, Shift, Flats)
+	}
+	Out.HasChord = true
+	return Out
+}
+
+sline lyric_line const str &L, int Shift, bool Flats {
+	sline Out
+	Out.Kind = "lyric"
+	str Chord = ""
+	str Text = ""
+	long I = 0
+	while I < L.length {
+		if L[I] == '[' {
+			long Close = I + 1
+			while Close < L.length && L[Close] != ']' {
+				Close++
+			}
+			if Close < L.length {
+				if Text.length > 0 || Chord.length > 0 {
+					Out.Segs.add seg{.Chord = Chord.copy, .Text = Text.copy}
+				}
+				str Inside = Close > I + 1 ? L[I + 1 to Close - 1].trim : ""
+				Chord = transpose_chord Inside, Shift, Flats
+				Text = ""
+				I = Close + 1
+				continue
+			}
+		}
+		long N = I + 1
+		while N < L.length && ((int)L[N] & 0xC0) == 0x80 {
+			N++
+		}
+		Text = Text + L[I to N - 1]
+		I = N
+	}
+	if Text.length > 0 || Chord.length > 0 {
+		Out.Segs.add seg{.Chord = Chord.copy, .Text = Text.copy}
+	}
+	// a chord inside a word: the word split with a hyphen ("an - gel")
+	for K in 1 to Out.Segs.length - 1 {
+		str Before = Out.Segs[K - 1].Text.copy
+		str After = Out.Segs[K].Text.copy
+		if Out.Segs[K].Chord != "" && Before.length > 0 && After.length > 0 && letter_end(Before) && letter_start(After) {
+			Out.Segs[K - 1].Text = Before + " - "
+		}
+	}
+	for S in Out.Segs {
+		if S.Chord != "" {
+			Out.HasChord = true
+		}
+	}
+	return Out
+}
+
+bool is_letter char C {
+	int N = (int)C & 255
+	return (N >= 65 && N <= 90) || (N >= 97 && N <= 122) || N >= 128 || C == '\''
+}
+
+bool letter_end const str &T {
+	return is_letter T[T.length - 1]
+}
+
+bool letter_start const str &T {
+	return is_letter T[0]
+}
+
+// ---- transposing
+
+int note_index const str &Name {
+	list str Sharp = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"}
+	list str Flat = {"C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"}
+	long At = Sharp.find Name
+	if At >= 0 {
+		return (int)At
+	}
+	At = Flat.find Name
+	if At >= 0 {
+		return (int)At
+	}
+	if Name == "Cb" {
+		return 11
+	}
+	if Name == "B#" {
+		return 0
+	}
+	if Name == "Fb" {
+		return 4
+	}
+	if Name == "E#" {
+		return 5
+	}
+	return -1
+}
+
+str note_name int Index, bool Flats {
+	list str Sharp = {"C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"}
+	list str Flat = {"C", "Db", "D", "Eb", "E", "F", "Gb", "G", "Ab", "A", "Bb", "B"}
+	int I = ((Index % 12) + 12) % 12
+	return Flats ? Flat[I].copy : Sharp[I].copy
+}
+
+// a chord moved Shift semitones: its root, and a bass after /, and one
+// after ( as in "(D)"; "N.C." and what isn't a chord stay as they are
+str transpose_chord const str &Chord, int Shift, bool Flats {
+	if Shift == 0 || Chord.length == 0 {
+		return Chord.copy
+	}
+	str Out = ""
+	long I = 0
+	while I < Chord.length {
+		char Ch = Chord[I]
+		bool Starts = I == 0 || Chord[I - 1] == '/' || Chord[I - 1] == '('
+		if Starts && Ch >= 'A' && Ch <= 'G' {
+			long N = I + 1
+			if N < Chord.length && (Chord[N] == '#' || Chord[N] == 'b') {
+				N++
+			}
+			str Root = Chord[I to N - 1]
+			int At = note_index Root
+			if At >= 0 {
+				Out = Out + note_name(At + Shift, Flats)
+				I = N
+				continue
+			}
+		}
+		Out = Out + Chord[I to I]
+		I++
+	}
+	return Out
+}
+
+// whether a key, moved Shift semitones, is written with flats (F, Bb, Eb,
+// Ab, Db, and their relative minors)
+bool key_has_flats const str &Key, int Shift {
+	str K = Key.trim
+	if K.length == 0 {
+		return false
+	}
+	long N = 1
+	if K.length > 1 && (K[1] == '#' || K[1] == 'b') {
+		N = 2
+	}
+	str RootName = K[0 to N - 1]
+	int At = note_index RootName
+	if At < 0 {
+		return false
+	}
+	str Rest = K.length > N ? K[N to K.length - 1].lower : ""
+	bool Minor = Rest.starts_with("m") && !Rest.starts_with("maj")
+	int Major = (((At + Shift + (Minor ? 3 : 0)) % 12) + 12) % 12
+	if Shift == 0 {
+		// (as written: flats if it's written with one)
+		if K.contains "b" {
+			return true
+		}
+		if K.contains "#" {
+			return false
+		}
+	}
+	return Major == 5 || Major == 10 || Major == 3 || Major == 8 || Major == 1
+}
+
+// the chords a chart uses, each once, in the order they first come (the
+// phone's chord bar)
+list str chords_in const str &Body {
+	list str Out
+	long I = 0
+	while I < Body.length {
+		if Body[I] == '[' {
+			long Close = I + 1
+			while Close < Body.length && Body[Close] != ']' && Body[Close] != '\n' {
+				Close++
+			}
+			if Close < Body.length && Body[Close] == ']' && Close > I + 1 {
+				str C = Body[I + 1 to Close - 1].trim
+				if C.length > 0 && Out.find(C) < 0 {
+					Out.add C.copy
+				}
+			}
+			I = Close
+		}
+		I++
+	}
+	return Out
+}
+
+// without the spaces and tabs at its end
+str trimmed_end const str &T {
+	long N = T.length
+	while N > 0 && (T[N - 1] == ' ' || T[N - 1] == '\t') {
+		N--
+	}
+	return N > 0 ? T[0 to N - 1] : ""
+}

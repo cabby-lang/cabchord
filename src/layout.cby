@@ -1,0 +1,328 @@
+// layout.cby -- a song laid out on A4 pages, as the PDF prints it and the
+// preview draws it: everything placed in points (1/72 of an inch) from
+// each page's top left corner.
+//
+// The words are measured as Helvetica's (and Helvetica Bold's), which a
+// PDF has without a font in it: the PDF's are exact, and the preview's
+// font is fitted to them.
+//
+// Page one: the title at the top left, the composers under it in small
+// grey, then "Key - G | Tempo - 76 | Time - 4/4". The pages after it: a
+// small running title (the title, and the key at the right, a line under).
+// Sections in bold capitals; chords in bold over the words they fall on,
+// a chord inside a word splitting it with a hyphen, the words spaced out
+// where chords are close. One column or two; a section is never split
+// between columns or pages. The copyright at the very foot of the last
+// page; "1 of 2" at the foot of each page, when there's more than one.
+
+use local song
+
+const double PAGE_W = 595.28
+const double PAGE_H = 841.89
+const double SIDE = 48.0
+const double TOP = 48.0
+const double COLUMN_GAP = 28.0
+
+// something on a page: words ("text"), or a line ("rule", W long)
+struct item {
+	str Kind
+	double X
+	double Y                 // the top of its line
+	double Size
+	bool Bold
+	double Grey              // 0 black, 1 white
+	str Text
+	double W
+}
+
+struct page {
+	list item Items
+}
+
+// ---- measuring, as Helvetica
+
+// a text's characters as Windows' Latin letters (WinAnsi, a PDF's), one
+// number each: ’ “ ” – — … • kept, what's not there a question mark
+list int ansi_codes const str &T {
+	list int Out
+	long I = 0
+	while I < T.length {
+		int B = (int)T[I] & 255
+		if B < 128 {
+			Out.add B
+			I++
+			continue
+		}
+		int Code = 0
+		long N = 1
+		if (B & 0xE0) == 0xC0 && I + 1 < T.length {
+			Code = ((B & 0x1F) << 6) | ((int)T[I + 1] & 0x3F)
+			N = 2
+		} else if (B & 0xF0) == 0xE0 && I + 2 < T.length {
+			Code = ((B & 0x0F) << 12) | (((int)T[I + 1] & 0x3F) << 6) | ((int)T[I + 2] & 0x3F)
+			N = 3
+		} else if (B & 0xF8) == 0xF0 && I + 3 < T.length {
+			Code = 0x10000
+			N = 4
+		}
+		I += N
+		if Code >= 160 && Code <= 255 {
+			Out.add Code
+		} else if Code == 0x2019 {
+			Out.add 0x92
+		} else if Code == 0x2018 {
+			Out.add 0x91
+		} else if Code == 0x201C {
+			Out.add 0x93
+		} else if Code == 0x201D {
+			Out.add 0x94
+		} else if Code == 0x2013 {
+			Out.add 0x96
+		} else if Code == 0x2014 {
+			Out.add 0x97
+		} else if Code == 0x2026 {
+			Out.add 0x85
+		} else if Code == 0x2022 {
+			Out.add 0x95
+		} else if Code == 0x266F {
+			// (♯ and ♭, as a chord might be written)
+			Out.add 35
+		} else if Code == 0x266D {
+			Out.add 98
+		} else {
+			Out.add 63
+		}
+	}
+	return Out
+}
+
+// how wide a text is, in points, at a size
+double text_width const str &T, bool Bold, double Size {
+	int Total = 0
+	for Code in ansi_codes T {
+		Total += Bold ? HelveticaBold[Code] : Helvetica[Code]
+	}
+	return (double)Total * Size / 1000.0
+}
+
+// ---- laying out
+
+item text_item double X, double Y, double Size, bool Bold, double Grey, const str &Text {
+	return item{.Kind = "text", .X = X, .Y = Y, .Size = Size, .Bold = Bold, .Grey = Grey, .Text = Text.copy}
+}
+
+str key_line const song &S, const str &Key {
+	list str Parts
+	if Key.trim != "" {
+		Parts.add "Key - " + Key.trim
+	}
+	if S.Tempo.trim != "" {
+		Parts.add "Tempo - " + S.Tempo.trim
+	}
+	if S.Time.trim != "" {
+		Parts.add "Time - " + S.Time.trim
+	}
+	return Parts.join " | "
+}
+
+// a section laid out from 0, 0 in a column Width wide: its height (and its items, in Out)
+double lay_section const section &Sec, double Width, bool Two, list item &Out {
+	double Lyric = Two ? 11.25 : 12.0
+	double ChordSize = 11.0
+	double ChordH = 13.5
+	double Indent = Two ? 6.0 : 18.0
+	double Y = 0.0
+	if Sec.Name.trim != "" {
+		Out.add text_item(0.0, Y, 11.25, true, 0.0, Sec.Name.trim.upper)
+		Y += 19.5
+	}
+	for L in Sec.Lines {
+		if L.Kind == "bars" {
+			double Cell = Two ? 42.0 : 64.0
+			double X = Indent
+			for C in L.Cells {
+				if X + Cell > Width && X > Indent {
+					Out.add text_item(X, Y, ChordSize, true, 0.0, "|")
+					Y += 21.0
+					X = Indent
+				}
+				Out.add text_item(X, Y, ChordSize, true, 0.0, "|")
+				if C.length > 0 {
+					Out.add text_item(X + 9.0, Y, ChordSize, true, 0.0, C)
+				}
+				X += Cell
+			}
+			Out.add text_item(X, Y, ChordSize, true, 0.0, "|")
+			Y += 23.0
+			continue
+		}
+		double RowH = L.HasChord ? ChordH + Lyric * 1.35 + 2.0 : Lyric * 1.4
+		double TextY = L.HasChord ? ChordH : 0.0
+		double X = Indent
+		for S in L.Segs {
+			str Words = S.Text.copy
+			double Cw = S.Chord.length > 0 ? text_width(S.Chord, true, ChordSize) + 6.0 : 0.0
+			double Tw = text_width Words, false, Lyric
+			double Wd = Cw > Tw ? Cw : Tw
+			if X + Wd > Width && X > Indent {
+				// (too long for the column: carried on below)
+				Y += RowH
+				X = Indent
+				while Words.length > 0 && Words[0] == ' ' {
+					Words = Words.length > 1 ? Words[1 to Words.length - 1] : ""
+				}
+				Tw = text_width Words, false, Lyric
+				Wd = Cw > Tw ? Cw : Tw
+			}
+			if S.Chord.length > 0 {
+				Out.add text_item(X, Y, ChordSize, true, 0.0, S.Chord)
+			}
+			if Words.length > 0 {
+				Out.add text_item(X, Y + TextY, Lyric, false, 0.0, Words)
+			}
+			X += Wd
+		}
+		Y += RowH
+	}
+	return Y
+}
+
+// a song on its pages, its chords moved Shift semitones
+list page lay_out const song &S, int Shift {
+	bool Flats = key_has_flats S.Key, Shift
+	str Key = transpose_chord S.Key.trim, Shift, Flats
+	list section Secs = read_chart S.Body, Shift, Flats
+	bool Two = S.Columns == 2
+	double Inner = PAGE_W - SIDE * 2.0
+	double ColW = Two ? (Inner - COLUMN_GAP) / 2.0 : Inner
+	int Cols = Two ? 2 : 1
+	// the copyright's room, at the last page's foot
+	double CopyH = S.Copyright.length > 0 ? (double)S.Copyright.length * 11.0 + 12.0 : 0.0
+	double Floor = PAGE_H - 54.0
+	list page Pages
+	page First
+	str Title = S.Title.trim == "" ? "Untitled" : S.Title.trim
+	First.Items.add text_item(SIDE, TOP, 22.0, true, 0.0, Title)
+	double HeadY = TOP + 28.0
+	if S.Composers.trim != "" {
+		First.Items.add text_item(SIDE, HeadY, 9.0, false, 0.33, S.Composers.trim)
+		HeadY += 13.0
+	}
+	str KeyLine = key_line S, Key
+	if KeyLine != "" {
+		First.Items.add text_item(SIDE, HeadY + 1.0, 9.75, true, 0.0, KeyLine)
+		HeadY += 15.0
+	}
+	double Start = HeadY + 18.0
+	Pages.add First
+	int Col = 0
+	double Y = Start
+	double Used = 0.0
+	list double ColBottoms = {Start, Start}
+	for Sec in Secs {
+		list item Block
+		double H = lay_section Sec, ColW, Two, Block
+		double Need = H
+		if Y + Need > Floor && Used > 0.0 {
+			// (the next column, or the next page)
+			if Col < Cols - 1 {
+				Col++
+			} else {
+				page Next
+				add_running Next, Title, Key
+				Pages.add Next
+				Col = 0
+				Start = TOP + 14.0
+				ColBottoms[0] = Start
+				ColBottoms[1] = Start
+			}
+			Y = Start
+			Used = 0.0
+		}
+		double Cx = SIDE + (double)Col * (ColW + COLUMN_GAP)
+		long Last = Pages.length - 1
+		for B in Block {
+			item It = B.copy
+			It.X = It.X + Cx
+			It.Y = It.Y + Y
+			Pages[Last].Items.add It
+		}
+		Y += H + 13.5
+		Used += H
+		ColBottoms[Col] = Y
+	}
+	// (no room for the copyright under what's on the last page: a page of its own)
+	double Lowest = ColBottoms[0] > ColBottoms[1] ? ColBottoms[0] : ColBottoms[1]
+	if CopyH > 0.0 && Lowest - 13.5 > Floor - CopyH + 6.0 {
+		page Next
+		add_running Next, Title, Key
+		Pages.add Next
+	}
+	// the copyright, centred at the foot of the last page
+	if S.Copyright.length > 0 {
+		long Last = Pages.length - 1
+		double Cy = PAGE_H - 46.0 - (double)S.Copyright.length * 11.0
+		for C in S.Copyright {
+			double Cw = text_width C, false, 8.0
+			Pages[Last].Items.add text_item((PAGE_W - Cw) / 2.0, Cy, 8.0, false, 0.27, C)
+			Cy += 11.0
+		}
+	}
+	// "1 of 2", at each page's foot
+	if Pages.length > 1 {
+		for I in Pages.length {
+			str Label = (I + 1).text + " of " + Pages.length.text
+			double Lw = text_width Label, false, 8.25
+			Pages[I].Items.add text_item(PAGE_W - SIDE - Lw, PAGE_H - 30.0, 8.25, false, 0.27, Label)
+		}
+	}
+	return Pages
+}
+
+// the small title at the top of a page after the first: the title, the key at the right, a line under
+void add_running page &P, const str &Title, const str &Key {
+	P.Items.add text_item(SIDE, TOP - 18.0, 9.0, true, 0.13, Title)
+	if Key.trim != "" {
+		str K = "Key - " + Key.trim
+		double Kw = text_width K, false, 9.0
+		P.Items.add text_item(PAGE_W - SIDE - Kw, TOP - 18.0, 9.0, false, 0.33, K)
+	}
+	P.Items.add item{.Kind = "rule", .X = SIDE, .Y = TOP - 3.0, .W = PAGE_W - SIDE * 2.0, .Grey = 0.8}
+}
+int Helvetica[256] = {
+	278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278,
+	278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278,
+	278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278,
+	556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556,
+	1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778,
+	667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469, 556,
+	333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556,
+	556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584, 350,
+	556, 350, 222, 556, 333, 1000, 556, 556, 333, 1000, 667, 333, 1000, 350, 611, 350,
+	350, 222, 222, 333, 333, 350, 556, 1000, 333, 1000, 500, 333, 944, 350, 500, 667,
+	278, 333, 556, 556, 556, 556, 260, 556, 333, 737, 370, 556, 584, 333, 737, 333,
+	400, 584, 333, 333, 333, 556, 537, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+	667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278,
+	722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+	556, 556, 556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278,
+	556, 556, 556, 556, 556, 556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500
+}
+
+int HelveticaBold[256] = {
+	278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278,
+	278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278,
+	278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278,
+	556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611,
+	975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778,
+	667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584, 556,
+	333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611,
+	611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584, 350,
+	556, 350, 278, 556, 500, 1000, 556, 556, 333, 1000, 667, 333, 1000, 350, 611, 350,
+	350, 278, 278, 500, 500, 350, 556, 1000, 333, 1000, 556, 333, 944, 350, 500, 667,
+	278, 333, 556, 556, 556, 556, 280, 556, 333, 737, 370, 556, 584, 333, 737, 333,
+	400, 584, 333, 333, 333, 611, 556, 278, 333, 333, 365, 556, 834, 834, 834, 611,
+	722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 278, 278, 278, 278,
+	722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611,
+	556, 556, 556, 556, 556, 556, 889, 556, 556, 556, 556, 556, 278, 278, 278, 278,
+	611, 611, 611, 611, 611, 611, 611, 584, 611, 611, 611, 611, 611, 556, 611, 556
+}
