@@ -451,9 +451,23 @@ object cabchord : gui.window {
 		if Phone {
 			C.set_typing Name != ""
 			C.fresh_typing
-			C.set_input Name == "tempo" ? "number" : "text"
+			C.set_input keyboard_for(Name)
 		}
 		C.redraw
+	}
+
+	// the phone's keyboard for each box: a capital at each word of a title
+	// or a name, at each sentence of the chart and the copyright; numbers
+	// for the tempo; the key and time as they're typed
+	str keyboard_for const str &Name const {
+		if Name == "tempo" {
+			return "number"
+		} else if Name == "title" || Name == "composers" {
+			return "name"
+		} else if Name == "chart" || Name == "copyright" {
+			return "sentences"
+		}
+		return "plain"
 	}
 
 	list str field_order {
@@ -1690,7 +1704,15 @@ object cabchord : gui.window {
 	}
 
 	bool one_character const str &K const {
-		if K.length == 0 || K.length > 4 {
+		if K.length == 0 {
+			return false
+		}
+		// (anything past ASCII is typed: a letter with an accent, an emoji,
+		// an emoji of several (a family, a skin tone); keys' names are words)
+		if ((int)K[0] & 255) >= 128 {
+			return true
+		}
+		if K.length > 4 {
 			return false
 		}
 		if K.length > 1 && K.lower != K.upper {
