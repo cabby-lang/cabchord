@@ -50,6 +50,19 @@ struct zone {
 	int N
 }
 
+// where a detail's words were drawn (to find the letter under the mouse)
+struct fieldbox {
+	str Name
+	double X
+	double Ty
+	double Lh
+	double Size
+	double Shift
+	list long Bytes            // each place between letters: its byte, its row, and its x
+	list long Rows
+	list double Xs
+}
+
 // a song in the phone's list
 struct entry {
 	str Path
@@ -75,6 +88,10 @@ object cabchord : gui.window {
 	bool PagesStale = true
 	str Focus = "chart"      // what has the keys: "chart", a detail ("title"...), "search", or ""
 	long FCaret              // the caret in a detail, its byte
+	long FAnchor             // what's chosen in it: from here to the caret (the same: nothing)
+	double FShift            // how far its words are moved left, so the caret shows in a long one
+	bool FDragging           // (choosing in a detail with the mouse)
+	list fieldbox Boxes      // where each detail's words were drawn
 	double PreviewScroll
 	double PreviewMost
 	bool Dragging
@@ -429,6 +446,8 @@ object cabchord : gui.window {
 	void focus_on const str &Name {
 		Focus = Name.copy
 		FCaret = field_value(Name).length
+		FAnchor = FCaret
+		FShift = 0.0
 		if Phone {
 			C.set_typing Name != ""
 			C.fresh_typing
@@ -451,53 +470,95 @@ object cabchord : gui.window {
 		}
 		str F = Focus.copy
 		str V = field_value F
-		long At = FCaret > V.length ? V.length : FCaret
-		str Before = At > 0 ? V[0 to At - 1] : ""
-		str After = At < V.length ? V[At to V.length - 1] : ""
+		long A = 0
+		long B = 0
+		field_choice V, A, B
+		str Before = A > 0 ? V[0 to A - 1] : ""
+		str After = B < V.length ? V[B to V.length - 1] : ""
 		str Clean = F == "copyright" ? T.copy : T.replace("\n", " ")
 		set_field F, Before + Clean + After
-		FCaret = At + Clean.length
+		FCaret = A + Clean.length
+		FAnchor = FCaret
 	}
 
-	// a detail's keys (true: it took the key)
+	// what's chosen in the detail with the keys, from A up to B (the caret, twice, if nothing)
+	void field_choice const str &V, long &A, long &B {
+		long C1 = FCaret > V.length ? V.length : FCaret
+		long C2 = FAnchor > V.length ? V.length : FAnchor
+		A = C1 < C2 ? C1 : C2
+		B = C1 < C2 ? C2 : C1
+	}
+
+	bool field_chosen {
+		return FAnchor != FCaret
+	}
+
+	// the word round a byte of a detail, chosen (a double click)
+	void choose_field_word const str &V, long At {
+		long A = At
+		long B = At
+		while A > 0 && word_char(V[A - 1]) {
+			A--
+		}
+		while B < V.length && word_char(V[B]) {
+			B++
+		}
+		FAnchor = A
+		FCaret = B
+	}
+
+	// a detail's keys (true: it took the key); Shift chooses as the caret moves
 	bool field_key const str &K {
 		str F = Focus.copy
 		str V = field_value F
 		long At = FCaret > V.length ? V.length : FCaret
-		if K == "backspace" {
-			if At > 0 {
-				long B = before_letter V, At
-				str Before = B > 0 ? V[0 to B - 1] : ""
-				str After = At < V.length ? V[At to V.length - 1] : ""
-				set_field F, Before + After
-				FCaret = B
+		bool Shift = K.starts_with "shift+"
+		str Bare = K.replace "shift+", ""
+		long A = 0
+		long B = 0
+		field_choice V, A, B
+		if K == "backspace" || K == "delete" || K == "ctrl+backspace" {
+			if A == B {
+				if K == "delete" {
+					B = At < V.length ? after_letter(V, At) : At
+				} else {
+					A = At > 0 ? before_letter(V, At) : 0
+				}
 			}
-		} else if K == "delete" {
-			if At < V.length {
-				long N = after_letter V, At
-				str Before = At > 0 ? V[0 to At - 1] : ""
-				str After = N < V.length ? V[N to V.length - 1] : ""
+			if B > A {
+				str Before = A > 0 ? V[0 to A - 1] : ""
+				str After = B < V.length ? V[B to V.length - 1] : ""
 				set_field F, Before + After
 			}
-		} else if K == "left" {
-			FCaret = At > 0 ? before_letter(V, At) : 0
-		} else if K == "right" {
-			FCaret = At < V.length ? after_letter(V, At) : V.length
-		} else if K == "home" {
-			FCaret = 0
-		} else if K == "end" {
-			FCaret = V.length
-		} else if K == "enter" && Focus == "copyright" {
+			FCaret = A
+			FAnchor = A
+		} else if Bare == "left" || Bare == "right" || Bare == "home" || Bare == "end" || (F == "copyright" && (Bare == "up" || Bare == "down")) {
+			if !Shift && A != B && (Bare == "left" || Bare == "right") {
+				// (something chosen: the caret to its start, or its end)
+				FCaret = Bare == "left" ? A : B
+			} else if Bare == "left" {
+				FCaret = At > 0 ? before_letter(V, At) : 0
+			} else if Bare == "right" {
+				FCaret = At < V.length ? after_letter(V, At) : V.length
+			} else if Bare == "home" || Bare == "up" {
+				FCaret = 0
+			} else {
+				FCaret = V.length
+			}
+			if !Shift {
+				FAnchor = FCaret
+			}
+		} else if K == "enter" && F == "copyright" {
 			type_in "\n"
 		} else if K == "enter" || K == "tab" || K == "shift+tab" {
-			if Focus == "search" {
+			if F == "search" {
 				return true
 			}
 			list str Order = field_order
-			long I = Order.find Focus
+			long I = Order.find F
 			if K == "shift+tab" {
 				focus_on I > 0 ? Order[I - 1] : Order[0]
-			} else if I + 1 < Order.length && (Phone || I + 1 < Order.length) {
+			} else if I + 1 < Order.length {
 				focus_on Order[I + 1]
 			} else {
 				focus_on Phone ? "" : "chart"
@@ -505,12 +566,55 @@ object cabchord : gui.window {
 		} else if K == "ctrl+v" {
 			type_in gui.clipboard
 		} else if K == "ctrl+a" {
+			FAnchor = 0
 			FCaret = V.length
+		} else if K == "ctrl+c" || K == "ctrl+x" {
+			if B > A {
+				str Part = V[A to B - 1]
+				gui.set_clipboard Part
+				if K == "ctrl+x" {
+					str Before = A > 0 ? V[0 to A - 1] : ""
+					str After = B < V.length ? V[B to V.length - 1] : ""
+					set_field F, Before + After
+					FCaret = A
+					FAnchor = A
+				}
+			}
+		} else if K == "escape" && A != B {
+			FAnchor = FCaret
 		} else {
 			return false
 		}
 		C.redraw
 		return true
+	}
+
+	// the byte of a detail under the mouse (its words as drawn): the nearest place between letters
+	long field_byte_at const str &Name, double Mx, double My {
+		for Bi in Boxes.length {
+			fieldbox Bx = Boxes[Bi].copy
+			if Bx.Name != Name {
+				continue
+			}
+			long R = Bx.Lh > 0.0 ? (long)((My - Bx.Ty) / Bx.Lh) : 0
+			long Most = Bx.Rows.length > 0 ? Bx.Rows[Bx.Rows.length - 1] : 0
+			R = R < 0 ? 0 : (R > Most ? Most : R)
+			double X = Mx - Bx.X + Bx.Shift
+			long Best = -1
+			double BestD = 0.0
+			for I in Bx.Bytes.length {
+				if Bx.Rows[I] != R {
+					continue
+				}
+				double D = Bx.Xs[I] > X ? Bx.Xs[I] - X : X - Bx.Xs[I]
+				if Best < 0 || D < BestD {
+					Best = Bx.Bytes[I]
+					BestD = D
+				}
+			}
+			return Best < 0 ? field_value(Name).length : Best
+		}
+		return field_value(Name).length
 	}
 
 	// ---- drawing
@@ -525,6 +629,7 @@ object cabchord : gui.window {
 
 	void draw {
 		Zones.clear
+		Boxes.clear
 		refresh_pages
 		double W = (double)C.width
 		double H = (double)C.height
@@ -610,16 +715,80 @@ object cabchord : gui.window {
 			C.write X + 12.0, Ty, Hint
 			C.set_color TEXT
 		}
+		// (a long one, the caret at its end: its words moved left so it shows)
+		long A = 0
+		long B = 0
+		field_choice V, A, B
+		double Shift = 0.0
+		if Has && Name != "copyright" {
+			long Cat = FCaret > V.length ? V.length : FCaret
+			double Cx = C.text_width Cat > 0 ? V[0 to Cat - 1] : ""
+			double Room = W - 24.0
+			if Cx - FShift > Room {
+				FShift = Cx - Room
+			} else if Cx < FShift {
+				FShift = Cx
+			}
+			FShift = FShift < 0.0 ? 0.0 : FShift
+			Shift = FShift
+		}
+		fieldbox Box
+		Box.Name = Name.copy
+		Box.X = X + 10.0
+		Box.Ty = Ty
+		Box.Lh = Lh
+		Box.Size = Size
+		Box.Shift = Shift
+		long At0 = 0
+		for R in Rows.length {
+			str Row = Rows[R].copy
+			long I = 0
+			while true {
+				Box.Bytes.add At0 + I
+				Box.Rows.add R
+				Box.Xs.add C.text_width(I > 0 ? Row[0 to I - 1] : "")
+				if I >= Row.length {
+					break
+				}
+				I = after_letter Row, I
+			}
+			At0 += Row.length + 1
+		}
+		Boxes.add Box
+		double Tx = X + 10.0 - Shift
 		long Before = 0
 		for R in Rows.length {
-			C.write X + 10.0, Ty + (double)R * Lh, Rows[R]
+			str Row = Rows[R].copy
+			double Ry = Ty + (double)R * Lh
+			long Ends = Before + Row.length
+			// what's chosen in this row: on the accent
+			long ChoseFrom = A > Before ? A - Before : 0
+			long ChoseUpto = B < Ends ? B - Before : Row.length
+			if Has && B > A && ChoseUpto > ChoseFrom && A <= Ends && B >= Before {
+				str Lead = ChoseFrom > 0 ? Row[0 to ChoseFrom - 1] : ""
+				str Mid = Row[ChoseFrom to ChoseUpto - 1]
+				double Lx = C.text_width Lead
+				double Mw = C.text_width Mid
+				C.set_color ACCENT
+				C.fill_rectangle Tx + Lx, Ry - 1.0, Mw, Size * 1.3
+				C.set_color TEXT
+				C.write Tx, Ry, Lead
+				C.set_color ON_ACCENT
+				C.write Tx + Lx, Ry, Mid
+				C.set_color TEXT
+				if ChoseUpto < Row.length {
+					str Rest = Row[ChoseUpto to]
+					C.write Tx + Lx + Mw, Ry, Rest
+				}
+			} else {
+				C.write Tx, Ry, Row
+			}
 			// the caret, in the row it's in
-			long Ends = Before + Rows[R].length
 			if Has && FCaret >= Before && FCaret <= Ends {
 				long In = FCaret - Before
-				str Part = In > 0 ? Rows[R][0 to In - 1] : ""
+				str Part = In > 0 ? Row[0 to In - 1] : ""
 				C.set_color ACCENT
-				C.fill_rectangle X + 10.0 + C.text_width(Part), Ty + (double)R * Lh, 2.0, Size * 1.25
+				C.fill_rectangle Tx + C.text_width(Part), Ry, 2.0, Size * 1.25
 				C.set_color TEXT
 			}
 			Before = Ends + 1
@@ -1287,7 +1456,22 @@ object cabchord : gui.window {
 		Holding = -1
 		if What.starts_with "field:" {
 			str Name = What[6 to What.length - 1]
-			focus_on Name
+			if Focus != Name {
+				focus_on Name
+			}
+			// the caret where it's clicked (Shift: choosing to there; a
+			// double click: the word)
+			long At = field_byte_at Name, X, Y
+			str V = field_value Name
+			if C.clicks == 2 {
+				choose_field_word V, At
+			} else {
+				FCaret = At
+				if !gui.shift_held {
+					FAnchor = At
+				}
+				FDragging = !Phone
+			}
 		} else if What == "chart" {
 			if Focus != "chart" {
 				focus_on "chart"
@@ -1396,6 +1580,14 @@ object cabchord : gui.window {
 	}
 
 	void moved {
+		if FDragging && gui.mouse_held && C.mouse_x >= 0 && Focus != "" && Focus != "chart" {
+			double Mx = (double)C.mouse_x
+			double My = (double)C.mouse_y
+			str F = Focus.copy
+			FCaret = field_byte_at F, Mx, My
+			C.redraw
+			return
+		}
 		if Dragging && gui.mouse_held && C.mouse_x >= 0 {
 			long L = 0
 			long B = 0
@@ -1409,6 +1601,7 @@ object cabchord : gui.window {
 
 	void released {
 		Dragging = false
+		FDragging = false
 	}
 
 	void wheeled {

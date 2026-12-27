@@ -80,6 +80,21 @@ has "{title: Morning Light Again}" "$WORK/mine.chord" || fail "the title typed"
 has "{copyright: Second line}" "$WORK/mine.chord" || fail "a copyright line added"
 ok "the details typed, and saved"
 
+# what's chosen in a detail: Ctrl+A and typed over (the title); Shift+Home
+# and Ctrl+X (the composers: cut); a double click, a word (the key's)
+cp "$SONG" "$WORK/mine.chord"
+run "press 1 200 102; key ctrl+a; text Evening Light; press 1 200 164; key end; key shift+home; key ctrl+x; text Anon; double 1 40 226; text A; $(shot details-chosen) key ctrl+s; wait 100;"
+has "{title: Evening Light}" "$WORK/mine.chord" || fail "Ctrl+A in the title, typed over: $(grep title "$WORK/mine.chord")"
+has "{composers: Anon}" "$WORK/mine.chord" || fail "Shift+Home, Ctrl+X, typed: $(grep composers "$WORK/mine.chord")"
+has "{key: A}" "$WORK/mine.chord" || fail "a double click on the key, typed over: $(grep key "$WORK/mine.chord")"
+ok "details: chosen with Ctrl+A, Shift and a double click; cut, typed over"
+
+# chosen with the mouse: dragged across the start of the title, typed over
+cp "$SONG" "$WORK/mine.chord"
+run "press 1 22 102; drag 1 84 102; release 1 84 102; text Late; key ctrl+s; wait 100;"
+has "{title: Late Light}" "$WORK/mine.chord" || fail "the title's first word dragged across, typed over: $(grep title "$WORK/mine.chord")"
+ok "details: chosen with the mouse"
+
 # ---- as a phone
 prun() { CABBY_GUI_PHONE=390x844 CABBY_GUI_SCRIPT="wait 100; $1 close" timeout 60 "$EXE" >"$WORK/out" 2>&1 || fail "the phone: $1"; }
 prun "$(shot phone-songs) press 1 300 780; wait 100; key S; key u; key n; key r; key i; key s; key e; $(shot phone-details) press 1 340 36; wait 100; press 1 200 300; press 1 34 806; wait 50; $(shot phone-write) press 1 290 98; wait 100; $(shot phone-chart) press 1 218 726; wait 50; press 1 200 794; wait 50; press 1 30 36; wait 100; $(shot phone-songs-after)"
