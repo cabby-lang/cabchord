@@ -634,6 +634,10 @@ object cabchord : gui.window {
 	// ---- drawing
 
 	void add_zone double X, double Y, double W, double H, const str &What, int N {
+		// (lit with the mouse over it: it does something when clicked)
+		if What != "chart" && What != "preview" && What != "page" && What != "field" {
+			C.clickable X, Y, W, H
+		}
 		Zones.add zone{.X = X, .Y = Y, .W = W, .H = H, .What = What.copy, .N = N}
 	}
 
