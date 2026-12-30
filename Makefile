@@ -47,3 +47,9 @@ uninstall:
 clean:
 	rm -f cabchord cabchord.apk
 	rm -rf shots
+
+# A newer Cabby: the programs built again with it. Each carries Cabby's
+# runtime inside it, so a fix in Cabby (a library's, the gui's) reaches a
+# program only when it's built again, not when only Cabby is.
+CABBY_BUILT := $(firstword $(shell command -v $(CABBY) 2>/dev/null))
+cabchord cabchord.apk: $(CABBY_BUILT)
