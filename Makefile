@@ -42,4 +42,8 @@ uninstall:
 	rm -f $(DESTDIR)$(PREFIX)/bin/cabchord $(DESTDIR)$(PREFIX)/share/applications/cabchord.desktop \
 		$(DESTDIR)$(PREFIX)/share/icons/hicolor/scalable/apps/cabchord.svg
 
-.PHONY: all apk check test install uninstall
+.PHONY: all apk check test install uninstall clean
+
+clean:
+	rm -f cabchord cabchord.apk
+	rm -rf shots
