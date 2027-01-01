@@ -116,6 +116,17 @@ object cabchord : gui.window {
 	double EdPan
 	int Holding = -1
 
+	// a card's edge: lit on every card while the window has the keys (as
+	// Cabpatch's border would be, round the whole window), plain without
+	str card_edge const {
+		return has_focus ? ACCENT.copy : BORDER.copy
+	}
+
+	// (the keys come or go: its cards drawn again, lit or not)
+	void keys_moved {
+		C.redraw
+	}
+
 	void build {
 		set_title "CabChord"
 		set_size 1280, 800
@@ -151,6 +162,7 @@ object cabchord : gui.window {
 		} else {
 			new_song
 		}
+		on_focus keys_moved
 	}
 
 	void tell const str &Words {
@@ -844,9 +856,10 @@ object cabchord : gui.window {
 	// ---- on a computer
 
 	void draw_desk double W, double H {
+		str CardEdge = card_edge
 		double G = look.gap
 		// the bar along the top
-		look.card_at C, 0.0, 0.0, W, BAR_H
+		look.card_edged C, 0.0, 0.0, W, BAR_H, CardEdge
 		C.set_color ACCENT
 		C.path 16.0, 14.0, 1.0, "M9 18V5l12-2v13M9 18a3 3 0 1 1-6 0a3 3 0 1 1 6 0M21 16a3 3 0 1 1-6 0a3 3 0 1 1 6 0"
 		C.set_font "Sans Bold 16"
@@ -874,7 +887,8 @@ object cabchord : gui.window {
 	}
 
 	void draw_left double X0, double Y0, double W, double H {
-		look.card_at C, X0, Y0, W, H
+		str CardEdge = card_edge
+		look.card_edged C, X0, Y0, W, H, CardEdge
 		double X = X0 + PAD
 		double Iw = W - PAD * 2.0
 		double Y = Y0 + PAD
@@ -948,7 +962,8 @@ object cabchord : gui.window {
 	}
 
 	void draw_preview double X0, double Y0, double W, double H {
-		look.card_at C, X0, Y0, W, H
+		str CardEdge = card_edge
+		look.card_edged C, X0, Y0, W, H, CardEdge
 		C.set_font "Sans Bold 13"
 		C.set_color TEXT
 		C.write X0 + PAD, Y0 + 15.0, "Preview"
